@@ -10,10 +10,43 @@ function serialize<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 export async function GET() {
   try {
     const overview = await getInvestmentOverview();
-    const byCurrency = new Map<string, { value: Prisma.Decimal; cost: Prisma.Decimal; cash: Prisma.Decimal }>();
-    for (const h of overview.holdings) { const code = h.asset.currency.code; const row = byCurrency.get(code) ?? { value: new Prisma.Decimal(0), cost: new Prisma.Decimal(0), cash: new Prisma.Decimal(0) }; row.value = row.value.plus(h.marketValue); row.cost = row.cost.plus(h.costBasis); byCurrency.set(code, row); }
-    for (const c of overview.cashAccounts) { const code = c.account.currency.code; const row = byCurrency.get(code) ?? { value: new Prisma.Decimal(0), cost: new Prisma.Decimal(0), cash: new Prisma.Decimal(0) }; row.cash = row.cash.plus(c.balance); byCurrency.set(code, row); }
-    const currencyRows = [...byCurrency.entries()].map(([code, row]) => ({ code, invested: row.value, costBasis: row.cost, cash: row.cash, total: row.value.plus(row.cash), unrealized: row.value.minus(row.cost) }));
+    const byCurrency = new Map<string, { value: Prisma.Decimal; cost: Prisma.Decimal; cash: Prisma.Decimal; realized: Prisma.Decimal; dividends: Prisma.Decimal }>();
+    const getCurrencyRow = (code: string) => {
+      const row = byCurrency.get(code) ?? {
+        value: new Prisma.Decimal(0),
+        cost: new Prisma.Decimal(0),
+        cash: new Prisma.Decimal(0),
+        realized: new Prisma.Decimal(0),
+        dividends: new Prisma.Decimal(0),
+      };
+      byCurrency.set(code, row);
+      return row;
+    };
+
+    for (const account of overview.accounts) {
+      const row = getCurrencyRow(account.currency.code);
+      row.realized = row.realized.plus(overview.realizedByAccount[account.id] ?? 0);
+      row.dividends = row.dividends.plus(overview.dividendByAccount[account.id] ?? 0);
+    }
+    for (const holding of overview.holdings) {
+      const row = getCurrencyRow(holding.asset.currency.code);
+      row.value = row.value.plus(holding.marketValue);
+      row.cost = row.cost.plus(holding.costBasis);
+    }
+    for (const cashAccount of overview.cashAccounts) {
+      const row = getCurrencyRow(cashAccount.account.currency.code);
+      row.cash = row.cash.plus(cashAccount.balance);
+    }
+
+    const currencyRows = [...byCurrency.entries()].map(([code, row]) => ({
+      code,
+      invested: row.value,
+      costBasis: row.cost,
+      cash: row.cash,
+      total: row.value.plus(row.cash),
+      unrealized: row.value.minus(row.cost),
+      realizedProfit: row.realized.plus(row.dividends),
+    }));
     const primary = currencyRows.find(r => r.code === "IDR") ?? currencyRows[0] ?? { code: "IDR", invested: new Prisma.Decimal(0), costBasis: new Prisma.Decimal(0), cash: new Prisma.Decimal(0), total: new Prisma.Decimal(0), unrealized: new Prisma.Decimal(0) };
     const safeSummary = { totalValue: primary.invested, totalCost: primary.costBasis, totalCash: primary.cash, totalInvestmentValue: primary.total, unrealized: primary.unrealized, returnPct: primary.costBasis.isZero() ? new Prisma.Decimal(0) : primary.unrealized.div(primary.costBasis).mul(100), primaryCurrency: primary.code, byCurrency: currencyRows };
     return NextResponse.json(serialize({ ...overview, summary: safeSummary }));
