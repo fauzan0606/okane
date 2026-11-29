@@ -139,7 +139,7 @@ export async function createInvestmentTransactionV3(input: {
 export async function getInvestmentAccountLedger(accountId: string) {
   const account = await prisma.investmentAccount.findUnique({ where: { id: accountId }, include: { provider: true, currency: true, cashAccount: true } });
   if (!account) throw new Error("Investment account not found.");
-  const [transactions, dividends] = await Promise.all([
+  const [transactions, dividends, fees] = await Promise.all([
     prisma.investmentTransaction.findMany({
       where: { accountId, transactionType: { in: [InvestmentTransactionType.BUY, InvestmentTransactionType.SELL] } },
       include: { asset: { include: { currency: true } } },
@@ -148,6 +148,11 @@ export async function getInvestmentAccountLedger(accountId: string) {
     prisma.investmentTransaction.findMany({
       where: { accountId, transactionType: InvestmentTransactionType.DIVIDEND },
       select: { id: true, transactionDate: true, netCashAmount: true, asset: { include: { currency: true } } },
+      orderBy: [{ transactionDate: "desc" }, { createdAt: "desc" }],
+    }),
+    prisma.investmentTransaction.findMany({
+      where: { accountId, transactionType: InvestmentTransactionType.FEE },
+      select: { id: true, transactionDate: true, feeAmount: true, note: true, asset: { include: { currency: true } } },
       orderBy: [{ transactionDate: "desc" }, { createdAt: "desc" }],
     }),
   ]);
@@ -163,7 +168,7 @@ export async function getInvestmentAccountLedger(accountId: string) {
     const minSell = b.quantity.isZero() ? new D(0) : b.costBasisAmount.div(b.quantity).div(new D(99.71).div(100));
     return { id: b.id, lotId, transactionDate: b.transactionDate, asset: b.asset, quantity: b.quantity, soldQuantity: sold, remainingQuantity: remaining, unitPrice: b.unitPrice, totalCost: b.costBasisAmount, minimumSellPrice: money(minSell), currentPrice: p?.price ?? null, priceAsOf: p?.asOf ?? null, currentValue: money(currentValue), unrealizedGainLoss: money(currentValue.minus(remainingCost)), sales };
   });
-  return { account, rows, dividends, summary: { openLots: rows.filter((r) => r.remainingQuantity.gt(0)).length, openQuantity: rows.reduce((s, r) => s.plus(r.remainingQuantity), new D(0)), realizedGainLoss: sells.reduce((s, t) => s.plus(t.realizedGainLoss ?? 0), new D(0)) } };
+  return { account, rows, dividends, fees, summary: { openLots: rows.filter((r) => r.remainingQuantity.gt(0)).length, openQuantity: rows.reduce((s, r) => s.plus(r.remainingQuantity), new D(0)), realizedGainLoss: sells.reduce((s, t) => s.plus(t.realizedGainLoss ?? 0), new D(0)) } };
 }
 
 export async function setInvestmentCashBalance(input: { cashAccountId: string; balance: number; date: Date; note?: string }) {

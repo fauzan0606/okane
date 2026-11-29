@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { InvestmentAccountType, InvestmentAssetType, InvestmentTransactionType, Prisma } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
 import { refreshIndoPremierFeeRules } from "@/modules/investment/fee-rules";
 import { createInvestmentTransactionV2 } from "@/modules/investment/service-v2";
 import { addDefaultFeeRules, calculateBreakEvenPrice, calculateInvestmentCosts, createCashDeposit, createCashWithdrawal, createInvestmentAccount, createInvestmentAsset, createInvestmentProvider, getInvestmentOverview, recordInvestmentIncome, updateHoldingPrice } from "@/modules/investment/service";
@@ -10,7 +9,7 @@ function serialize<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 export async function GET() {
   try {
     const overview = await getInvestmentOverview();
-    const byCurrency = new Map<string, { value: Prisma.Decimal; cost: Prisma.Decimal; cash: Prisma.Decimal; realized: Prisma.Decimal; dividends: Prisma.Decimal }>();
+    const byCurrency = new Map<string, { value: Prisma.Decimal; cost: Prisma.Decimal; cash: Prisma.Decimal; realized: Prisma.Decimal; dividends: Prisma.Decimal; fees: Prisma.Decimal }>();
     const getCurrencyRow = (code: string) => {
       const row = byCurrency.get(code) ?? {
         value: new Prisma.Decimal(0),
@@ -18,6 +17,7 @@ export async function GET() {
         cash: new Prisma.Decimal(0),
         realized: new Prisma.Decimal(0),
         dividends: new Prisma.Decimal(0),
+        fees: new Prisma.Decimal(0),
       };
       byCurrency.set(code, row);
       return row;
@@ -27,6 +27,7 @@ export async function GET() {
       const row = getCurrencyRow(account.currency.code);
       row.realized = row.realized.plus(overview.realizedByAccount[account.id] ?? 0);
       row.dividends = row.dividends.plus(overview.dividendByAccount[account.id] ?? 0);
+      row.fees = row.fees.plus(overview.feeByAccount[account.id] ?? 0);
     }
     for (const holding of overview.holdings) {
       const row = getCurrencyRow(holding.asset.currency.code);
@@ -45,7 +46,7 @@ export async function GET() {
       cash: row.cash,
       total: row.value.plus(row.cash),
       unrealized: row.value.minus(row.cost),
-      realizedProfit: row.realized.plus(row.dividends),
+      realizedProfit: row.realized.plus(row.dividends).minus(row.fees),
     }));
     const primary = currencyRows.find(r => r.code === "IDR") ?? currencyRows[0] ?? { code: "IDR", invested: new Prisma.Decimal(0), costBasis: new Prisma.Decimal(0), cash: new Prisma.Decimal(0), total: new Prisma.Decimal(0), unrealized: new Prisma.Decimal(0) };
     const safeSummary = { totalValue: primary.invested, totalCost: primary.costBasis, totalCash: primary.cash, totalInvestmentValue: primary.total, unrealized: primary.unrealized, returnPct: primary.costBasis.isZero() ? new Prisma.Decimal(0) : primary.unrealized.div(primary.costBasis).mul(100), primaryCurrency: primary.code, byCurrency: currencyRows };

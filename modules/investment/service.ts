@@ -165,6 +165,7 @@ export async function getInvestmentOverview() {
     wallets,
     realizedTransactions,
     dividendTransactions,
+    feeTransactions,
   ] = await Promise.all([
     prisma.investmentProvider.findMany({
       where: { isActive: true },
@@ -288,6 +289,12 @@ export async function getInvestmentOverview() {
       where: { transactionType: InvestmentTransactionType.DIVIDEND, netCashAmount: { gt: 0 } },
       _sum: { netCashAmount: true },
     }),
+
+    prisma.investmentTransaction.groupBy({
+      by: ["accountId"],
+      where: { transactionType: InvestmentTransactionType.FEE },
+      _sum: { feeAmount: true },
+    }),
   ]);
 
   const holdingRows = holdings.map((h) => {
@@ -338,6 +345,9 @@ export async function getInvestmentOverview() {
     ),
     dividendByAccount: Object.fromEntries(
       dividendTransactions.map((row) => [row.accountId, row._sum.netCashAmount ?? new D(0)]),
+    ),
+    feeByAccount: Object.fromEntries(
+      feeTransactions.map((row) => [row.accountId, row._sum.feeAmount ?? new D(0)]),
     ),
     summary: {
       totalValue,
