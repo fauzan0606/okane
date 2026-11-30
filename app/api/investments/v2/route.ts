@@ -229,6 +229,8 @@ export async function POST(request: Request) {
       const accountId = String(body.accountId || "");
       const period = body.period === "YEARLY" ? "YEARLY" : "MONTHLY";
       const periodKey = String(body.periodKey || body.month || "");
+      const defaultWithdrawalDate = `${periodKey}${period === "YEARLY" ? "-01-01" : "-01"}`;
+      const withdrawalDate = String(body.withdrawalDate || defaultWithdrawalDate);
       const amount = Number(body.amount || 0);
       const fundingWalletId = String(body.fundingWalletId || "");
       const fundingCashAccountId = String(body.fundingCashAccountId || "");
@@ -238,7 +240,9 @@ export async function POST(request: Request) {
         const monthNumber = Number(periodKey.slice(5, 7));
         if (monthNumber < 1 || monthNumber > 12) return NextResponse.json({ error: "Select a valid fee month." }, { status: 400 });
       }
-      const date = new Date(`${periodKey}${period === "YEARLY" ? "-01-01" : "-01"}T12:00:00.000Z`);
+      const date = new Date(`${withdrawalDate}T12:00:00.000Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(withdrawalDate) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== withdrawalDate) return NextResponse.json({ error: "Select a valid fee withdrawal date." }, { status: 400 });
+      if (period === "MONTHLY" ? withdrawalDate.slice(0, 7) !== periodKey : withdrawalDate.slice(0, 4) !== periodKey) return NextResponse.json({ error: "The fee withdrawal date must fall within the selected fee period." }, { status: 400 });
       const marker = `__OKANE_GOLD_FEE__:${period}:${periodKey}`;
       const legacyMarker = period === "MONTHLY" ? `__OKANE_GOLD_MONTHLY_FEE__:${periodKey}` : null;
       const account = await prisma.investmentAccount.findUnique({ where: { id: accountId }, include: { holdings: { where: { quantity: { gt: 0 } }, include: { asset: true } } } });
