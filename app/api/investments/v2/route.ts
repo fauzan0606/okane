@@ -343,7 +343,7 @@ export async function POST(request: Request) {
     }
 
     if (action === "cash.setBalance") return NextResponse.json(serialize(await setInvestmentCashBalance({ cashAccountId: String(body.cashAccountId), balance: Number(body.balance), date: new Date(body.date), note: body.note ? String(body.note) : undefined })));
-    if (action === "market.refresh") return NextResponse.json(serialize(await refreshInvestmentStockPrices({ accountId: body.accountId ? String(body.accountId) : undefined, staleAfterMinutes: 0 })));
+    if (action === "market.refresh") return NextResponse.json(serialize(await refreshInvestmentStockPrices({ accountId: body.accountId ? String(body.accountId) : undefined, staleAfterMinutes: Number.isFinite(Number(body.staleAfterMinutes)) ? Math.max(0, Number(body.staleAfterMinutes)) : 0 })));
     return NextResponse.json({ error: "Unknown investment v2 action." }, { status: 400 });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Investment v2 operation failed." }, { status: 400 });
