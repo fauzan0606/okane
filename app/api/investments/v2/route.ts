@@ -105,15 +105,17 @@ export async function POST(request: Request) {
       const createCashAccount = body.createCashAccount !== false;
       const accountName = String(body.accountName || "").trim() || `${String(body.providerName || "").trim()}${rdnBankName ? ` · RDN ${rdnBankName}` : ""}`;
       const monthlyGoldFee = Number(body.monthlyGoldFee || 0);
-      if (!Number.isFinite(monthlyGoldFee) || monthlyGoldFee < 0) return NextResponse.json({ error: "Gold account fee cannot be negative." }, { status: 400 });
       const goldFeeFrequency = body.goldFeeFrequency === "YEARLY" ? "YEARLY" : "MONTHLY";
+      const goldFeeWithdrawalDate = String(body.goldFeeWithdrawalDate || "");
+      if (!Number.isFinite(monthlyGoldFee) || monthlyGoldFee < 0) return NextResponse.json({ error: "Gold account fee cannot be negative." }, { status: 400 });
+      if (goldFeeWithdrawalDate && (!/^\d{4}-\d{2}-\d{2}$/.test(goldFeeWithdrawalDate) || Number.isNaN(new Date(`${goldFeeWithdrawalDate}T12:00:00.000Z`).getTime()) || new Date(`${goldFeeWithdrawalDate}T12:00:00.000Z`).toISOString().slice(0, 10) !== goldFeeWithdrawalDate)) return NextResponse.json({ error: "Select a valid gold fee withdrawal date." }, { status: 400 });
       const investmentType = String(body.investmentType || InvestmentAssetType.STOCK) as InvestmentAssetType;
       if (!Object.values(InvestmentAssetType).includes(investmentType)) return NextResponse.json({ error: "Select a valid investment type." }, { status: 400 });
       const providerName = String(body.providerName || "").trim();
       if (!providerName || !accountName || !body.currencyId) return NextResponse.json({ error: "Provider, account name and currency are required." }, { status: 400 });
       const provider = await createInvestmentProvider({ name: providerName, countryCode: String(body.countryCode || "ID"), websiteUrl: body.websiteUrl ? String(body.websiteUrl) : undefined });
       await addDefaultFeeRules(provider.id);
-      const account = await prisma.investmentAccount.create({ data: { providerId: provider.id, name: accountName, accountType: createCashAccount ? InvestmentAccountType.COMBINED : InvestmentAccountType.PORTFOLIO, currencyId: String(body.currencyId), accountNumberMasked: rdnAccountNumber || null, note: JSON.stringify({ investmentType, rdnBankName, rdnAccountNumber, buyFeePct, sellFeePct, monthlyGoldFee, goldFeeFrequency }) } });
+      const account = await prisma.investmentAccount.create({ data: { providerId: provider.id, name: accountName, accountType: createCashAccount ? InvestmentAccountType.COMBINED : InvestmentAccountType.PORTFOLIO, currencyId: String(body.currencyId), accountNumberMasked: rdnAccountNumber || null, note: JSON.stringify({ investmentType, rdnBankName, rdnAccountNumber, buyFeePct, sellFeePct, monthlyGoldFee, goldFeeFrequency, goldFeeWithdrawalDate }) } });
       const cashAccount = createCashAccount ? await prisma.investmentCashAccount.create({ data: { accountId: account.id } }) : null;
       return NextResponse.json(serialize({ account, cashAccount }));
     }
@@ -132,14 +134,16 @@ export async function POST(request: Request) {
       const sellFeePct = Number(body.sellFeePct || 0);
       if (!Number.isFinite(buyFeePct) || buyFeePct < 0 || !Number.isFinite(sellFeePct) || sellFeePct < 0) return NextResponse.json({ error: "Trading fees cannot be negative." }, { status: 400 });
       const monthlyGoldFee = Number(body.monthlyGoldFee || 0);
-      if (!Number.isFinite(monthlyGoldFee) || monthlyGoldFee < 0) return NextResponse.json({ error: "Gold account fee cannot be negative." }, { status: 400 });
       const goldFeeFrequency = body.goldFeeFrequency === "YEARLY" ? "YEARLY" : "MONTHLY";
+      const goldFeeWithdrawalDate = String(body.goldFeeWithdrawalDate || "");
+      if (!Number.isFinite(monthlyGoldFee) || monthlyGoldFee < 0) return NextResponse.json({ error: "Gold account fee cannot be negative." }, { status: 400 });
+      if (goldFeeWithdrawalDate && (!/^\d{4}-\d{2}-\d{2}$/.test(goldFeeWithdrawalDate) || Number.isNaN(new Date(`${goldFeeWithdrawalDate}T12:00:00.000Z`).getTime()) || new Date(`${goldFeeWithdrawalDate}T12:00:00.000Z`).toISOString().slice(0, 10) !== goldFeeWithdrawalDate)) return NextResponse.json({ error: "Select a valid gold fee withdrawal date." }, { status: 400 });
       const investmentType = String(body.investmentType || investmentTypeFromNote(account.note)) as InvestmentAssetType;
       if (!Object.values(InvestmentAssetType).includes(investmentType)) return NextResponse.json({ error: "Select a valid investment type." }, { status: 400 });
       const updated = await prisma.$transaction(async tx => {
         const provider = await tx.investmentProvider.update({ where: { id: account.providerId }, data: { name: providerName, websiteUrl: body.websiteUrl ? String(body.websiteUrl).trim() : null } });
         const cashAccount = account.cashAccount || (body.createCashAccount === true ? await tx.investmentCashAccount.create({ data: { accountId: account.id } }) : null);
-        return tx.investmentAccount.update({ where: { id: account.id }, data: { name: String(body.accountName || "").trim() || `${provider.name}${rdnBankName ? ` · RDN ${rdnBankName}` : ""}`, accountType: cashAccount ? InvestmentAccountType.COMBINED : InvestmentAccountType.PORTFOLIO, currencyId, accountNumberMasked: rdnAccountNumber || null, note: JSON.stringify({ investmentType, rdnBankName, rdnAccountNumber, buyFeePct, sellFeePct, monthlyGoldFee, goldFeeFrequency }) } });
+        return tx.investmentAccount.update({ where: { id: account.id }, data: { name: String(body.accountName || "").trim() || `${provider.name}${rdnBankName ? ` · RDN ${rdnBankName}` : ""}`, accountType: cashAccount ? InvestmentAccountType.COMBINED : InvestmentAccountType.PORTFOLIO, currencyId, accountNumberMasked: rdnAccountNumber || null, note: JSON.stringify({ investmentType, rdnBankName, rdnAccountNumber, buyFeePct, sellFeePct, monthlyGoldFee, goldFeeFrequency, goldFeeWithdrawalDate }) } });
       });
       return NextResponse.json(serialize(updated));
     }
