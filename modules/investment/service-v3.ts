@@ -193,13 +193,55 @@ async function quote(symbol: string) {
   return { price: new D(q.regularMarketPrice), asOf: q.regularMarketTime ? new Date(q.regularMarketTime * 1000) : new Date() };
 }
 
+type MutualFundNav = { id: string; name: string; other_names?: string[]; active?: boolean; nav?: number | null; nav_date?: string | null; currency?: string | null };
+const normalizeFundName = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Date) {
+  const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(accountId ? { accountId } : {}), asset: { assetType: "MUTUAL_FUND", isActive: true } }, include: { asset: { include: { currency: true } } } });
+  const staleHoldings = holdings.filter((holding) => !holding.priceAsOf || holding.priceAsOf < cutoff);
+  if (!staleHoldings.length) return { updated: [] as Array<{ symbol: string; price: string; asOf: Date }>, errors: [] as Array<{ symbol: string; error: string }>, unmatched: [] as string[] };
+
+  const response = await fetch("https://reksadana.risanb.com/api/funds.json", { headers: { Accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`Mutual fund NAV source returned ${response.status}.`);
+  const funds = await response.json() as MutualFundNav[];
+  const fundsById = new Map(funds.map((fund) => [fund.id.toUpperCase(), fund]));
+  const fundsByName = new Map<string, MutualFundNav[]>();
+  for (const fund of funds) for (const label of [fund.name, ...(fund.other_names ?? [])]) {
+    const key = normalizeFundName(label);
+    if (key) fundsByName.set(key, [...(fundsByName.get(key) ?? []), fund]);
+  }
+
+  const updated: Array<{ symbol: string; price: string; asOf: Date }> = [];
+  const errors: Array<{ symbol: string; error: string }> = [];
+  const unmatched: string[] = [];
+  for (const holding of staleHoldings) {
+    const symbol = holding.asset.symbol?.trim().toUpperCase();
+    const exactId = symbol ? fundsById.get(symbol) : undefined;
+    const namedMatches = fundsByName.get(normalizeFundName(holding.asset.name)) ?? [];
+    const uniqueMatches = [...new Map(namedMatches.map((fund) => [fund.id, fund])).values()];
+    const fund = exactId ?? (uniqueMatches.length === 1 ? uniqueMatches[0] : undefined);
+    const label = holding.asset.symbol || holding.asset.name;
+    if (!fund) { unmatched.push(label); continue; }
+    if (fund.active === false || !Number.isFinite(Number(fund.nav)) || Number(fund.nav) <= 0 || !fund.nav_date) { errors.push({ symbol: label, error: "No recent NAV is available from the data source." }); continue; }
+    if (fund.currency && fund.currency.toUpperCase() !== holding.asset.currency.code.toUpperCase()) { errors.push({ symbol: label, error: `Source currency ${fund.currency} does not match ${holding.asset.currency.code}.` }); continue; }
+    const asOf = new Date(`${fund.nav_date}T00:00:00.000Z`);
+    if (Number.isNaN(asOf.getTime()) || asOf.getTime() > Date.now() + 86_400_000) { errors.push({ symbol: label, error: "The NAV date returned by the source is invalid." }); continue; }
+    try {
+      await prisma.investmentHolding.update({ where: { id: holding.id }, data: { currentPrice: new D(Number(fund.nav)), priceAsOf: asOf } });
+      updated.push({ symbol: label, price: String(fund.nav), asOf });
+    } catch (error) { errors.push({ symbol: label, error: error instanceof Error ? error.message : "Unable to save NAV." }); }
+  }
+  return { updated, errors, unmatched };
+}
+
 export async function refreshInvestmentStockPrices(input?: { accountId?: string; staleAfterMinutes?: number }) {
   const stale = input?.staleAfterMinutes ?? 15; const cutoff = new Date(Date.now() - stale * 60_000);
   const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(input?.accountId ? { accountId: input.accountId } : {}), asset: { assetType: "STOCK", symbol: { not: null } } }, include: { asset: true } });
   const symbols = [...new Set(holdings.filter((h) => !h.priceAsOf || h.priceAsOf < cutoff).map((h) => h.asset.symbol).filter((s): s is string => Boolean(s)))];
   const updated: Array<{ symbol: string; price: string; asOf: Date }> = []; const errors: Array<{ symbol: string; error: string }> = [];
   for (const stock of symbols) { try { const q = await quote(stock); const targets = holdings.filter((h) => h.asset.symbol === stock); await prisma.$transaction(targets.map((h) => prisma.investmentHolding.update({ where: { id: h.id }, data: { currentPrice: q.price, priceAsOf: q.asOf } }))); updated.push({ symbol: stock, price: q.price.toString(), asOf: q.asOf }); } catch (e) { errors.push({ symbol: stock, error: e instanceof Error ? e.message : "Unable to refresh price" }); } }
-  return { updated, errors, source: "Yahoo Finance chart endpoint", staleAfterMinutes: stale };
+  const mutualFunds = await refreshMutualFundPrices(input?.accountId, cutoff);
+  return { updated: [...updated, ...mutualFunds.updated], errors: [...errors, ...mutualFunds.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint", "Reksadana ID public NAV API"], staleAfterMinutes: stale };
 }
 
 export async function importInvestmentWorkbook(input: { accountId: string; buffer: Buffer; fileName: string }) {
