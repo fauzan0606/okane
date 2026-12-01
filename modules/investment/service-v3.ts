@@ -347,8 +347,11 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
 
 export async function importBibitTransactionPdf(input: { accountId: string; buffer: Buffer; fileName: string }) {
   const parsed = await parseBibitTransactionPdf(input.buffer);
-  const account = await prisma.investmentAccount.findUnique({ where: { id: input.accountId }, include: { currency: true, holdings: { where: { quantity: { gt: 0 } }, select: { id: true, quantity: true } } } });
+  const account = await prisma.investmentAccount.findUnique({ where: { id: input.accountId }, include: { provider: true, currency: true, holdings: { where: { quantity: { gt: 0 } }, select: { id: true, quantity: true } } } });
   if (!account) throw new Error("Investment account not found.");
+  let accountNote: { investmentType?: string } = {};
+  try { accountNote = account.note ? JSON.parse(account.note) as { investmentType?: string } : {}; } catch { /* Invalid account metadata is handled by the explicit type check below. */ }
+  if (!account.provider.name.toLowerCase().includes("bibit") || accountNote.investmentType !== "MUTUAL_FUND") throw new Error("Pilih akun reksa dana Bibit untuk mengimpor PDF ini.");
   if (account.currency.code.toUpperCase() !== "IDR") throw new Error("PDF Bibit Mutual Fund hanya dapat diimpor ke akun IDR.");
   const existingTransactions = await prisma.investmentTransaction.findMany({ where: { accountId: input.accountId }, include: { asset: { select: { name: true } } }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
   const existingBibitOnly = existingTransactions.every((transaction) => transaction.status === "IMPORTED" && (readMeta<BibitPdfMeta>(transaction.note, LOT)?.source === "BIBIT_PDF" || readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.source === "BIBIT_PDF"));
