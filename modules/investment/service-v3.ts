@@ -254,6 +254,189 @@ export async function refreshInvestmentStockPrices(input?: { accountId?: string;
   return { updated: [...updated, ...mutualFunds.updated], errors: [...errors, ...mutualFunds.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint (ID and US stocks/ETFs)", "Reksadana ID public NAV API"], staleAfterMinutes: stale };
 }
 
+const BIBIT_PDF = "__OKANE_BIBIT_PDF__:";
+type BibitPdfRow = { date: Date; name: string; type: "BUY" | "SELL" | "UNIT_DIVIDEND"; quantity: Prisma.Decimal; nav: Prisma.Decimal; value: Prisma.Decimal; sourceKey: string; rowNumber: number };
+type BibitPdfMeta = { source?: string; sourceKey?: string; lotId?: string; allocations?: Array<{ lotId: string; quantity: string }> };
+
+async function parseBibitTransactionPdf(buffer: Buffer) {
+  if (buffer.length < 8 || buffer.subarray(0, 5).toString("ascii") !== "%PDF-") throw new Error("File ini bukan PDF yang valid.");
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const document = await pdfjs.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, verbosity: 0 }).promise;
+  if (document.numPages > 100) throw new Error("PDF terlalu panjang. Unggah transaction history dengan rentang tanggal yang lebih pendek.");
+  const output: BibitPdfRow[] = [];
+  const warnings: string[] = [];
+  let hasBibitHeader = false;
+  let hasMutualFundHeader = false;
+  let rowNumber = 1;
+  const numberValue = (value: string) => {
+    const normalized = value.replace(/[\s,]/g, "").replace(/[^0-9.\-]/g, "");
+    const number = Number(normalized);
+    return Number.isFinite(number) ? number : null;
+  };
+  const parseBibitDate = (value: string) => {
+    const match = value.trim().match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+    if (!match) return null;
+    const months: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+    const month = months[match[2].toLowerCase()];
+    if (month === undefined) return null;
+    const date = new Date(Date.UTC(Number(match[3]), month, Number(match[1])));
+    return date.getUTCDate() === Number(match[1]) ? date : null;
+  };
+  for (let pageIndex = 1; pageIndex <= document.numPages; pageIndex += 1) {
+    const page = await document.getPage(pageIndex);
+    const content = await page.getTextContent();
+    const byY = new Map<number, Array<{ x: number; text: string }>>();
+    for (const item of content.items) {
+      if (!("str" in item) || !item.str.trim()) continue;
+      const text = item.str.trim();
+      if (/transaction history/i.test(text) || /pt bibit tumbuh bersama/i.test(text)) hasBibitHeader = true;
+      if (/mutual fund\s*[-–]\s*idr/i.test(text)) hasMutualFundHeader = true;
+      const x = item.transform[4];
+      const y = Math.round(item.transform[5] * 2) / 2;
+      const row = byY.get(y) ?? [];
+      row.push({ x, text });
+      byY.set(y, row);
+    }
+    let previous: { date: Date; name: string; type: string; unit: string; nav: string; buy: string; sell: string; rowNumber: number } | null = null;
+    const pageRows = [...byY.entries()].sort((a, b) => b[0] - a[0]);
+    for (const [, cells] of pageRows) {
+      const sorted = cells.sort((a, b) => a.x - b.x);
+      const dateCell = sorted.find((cell) => cell.x < 90 && parseBibitDate(cell.text));
+      const columns: Record<string, string[]> = { name: [], type: [], unit: [], nav: [], buy: [], sell: [] };
+      for (const cell of sorted) {
+        if (cell.x < 90) continue;
+        if (cell.x < 250) columns.name.push(cell.text);
+        else if (cell.x < 330) columns.type.push(cell.text);
+        else if (cell.x < 390) columns.unit.push(cell.text);
+        else if (cell.x < 465) columns.nav.push(cell.text);
+        else if (cell.x < 545) columns.buy.push(cell.text);
+        else columns.sell.push(cell.text);
+      }
+      if (dateCell) {
+        if (previous) previous.name = previous.name.trim();
+        rowNumber += 1;
+        previous = { date: parseBibitDate(dateCell.text)!, name: columns.name.join(" ").trim(), type: columns.type.join(" ").trim(), unit: columns.unit.join(" ").trim(), nav: columns.nav.join(" ").trim(), buy: columns.buy.join(" ").trim(), sell: columns.sell.join(" ").trim(), rowNumber };
+        const type = previous.type.toLowerCase();
+        if (type === "buy" || type === "sell" || type === "unit dividend") {
+          const quantity = numberValue(previous.unit);
+          const nav = numberValue(previous.nav);
+          const value = numberValue(type === "sell" ? previous.sell : previous.buy);
+          if (!previous.name || quantity === null || quantity <= 0 || nav === null || nav <= 0 || value === null || value <= 0) {
+            warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: transaksi tidak lengkap dan dilewati.`);
+            continue;
+          }
+          const transactionType = type === "buy" ? "BUY" : type === "sell" ? "SELL" : "UNIT_DIVIDEND";
+          output.push({ date: previous.date, name: previous.name, type: transactionType, quantity: new D(quantity), nav: new D(nav), value: new D(value), sourceKey: "", rowNumber });
+        } else if (previous.type && !/^(txn\.? date|type)$/i.test(previous.type)) warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: jenis transaksi “${previous.type}” belum didukung.`);
+      } else if (previous && columns.name.length) {
+        previous.name = `${previous.name} ${columns.name.join(" ")}`.trim();
+      }
+    }
+  }
+  if (!hasBibitHeader || !hasMutualFundHeader) throw new Error("Format PDF Bibit tidak dikenali. Unggah Transaction History bagian Mutual Fund - IDR.");
+  if (!output.length) throw new Error("Tidak ada transaksi reksa dana yang dapat dibaca di PDF ini.");
+  const occurrences = new Map<string, number>();
+  for (const row of output) {
+    const signature = [row.date.toISOString().slice(0, 10), normalizeFundName(row.name), row.type, row.quantity.toString(), row.nav.toString(), row.value.toString()].join("|");
+    const occurrence = occurrences.get(signature) ?? 0;
+    occurrences.set(signature, occurrence + 1);
+    row.sourceKey = crypto.createHash("sha256").update(`${signature}|${occurrence}`).digest("hex");
+  }
+  return { rows: output, warnings };
+}
+
+export async function importBibitTransactionPdf(input: { accountId: string; buffer: Buffer; fileName: string }) {
+  const parsed = await parseBibitTransactionPdf(input.buffer);
+  const account = await prisma.investmentAccount.findUnique({ where: { id: input.accountId }, include: { currency: true, holdings: { where: { quantity: { gt: 0 } }, select: { id: true, quantity: true } } } });
+  if (!account) throw new Error("Investment account not found.");
+  if (account.currency.code.toUpperCase() !== "IDR") throw new Error("PDF Bibit Mutual Fund hanya dapat diimpor ke akun IDR.");
+  const existingTransactions = await prisma.investmentTransaction.findMany({ where: { accountId: input.accountId }, include: { asset: { select: { name: true } } }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
+  const existingBibitOnly = existingTransactions.every((transaction) => transaction.status === "IMPORTED" && (readMeta<BibitPdfMeta>(transaction.note, LOT)?.source === "BIBIT_PDF" || readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.source === "BIBIT_PDF"));
+  if ((existingTransactions.length && !existingBibitOnly) || (!existingTransactions.length && account.holdings.length)) throw new Error("Akun ini sudah berisi posisi atau transaksi. Impor PDF Bibit ke akun reksa dana Bibit yang masih kosong agar saldo tidak tercatat ganda.");
+  const importedKeys = new Set(existingTransactions.flatMap((transaction) => [readMeta<BibitPdfMeta>(transaction.note, LOT)?.sourceKey, readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.sourceKey].filter((key): key is string => Boolean(key))));
+  let imported = 0;
+  let skipped = 0;
+  const warnings = [...parsed.warnings];
+  await prisma.$transaction(async (tx) => {
+    type BibitLot = { lotId: string; date: Date; remaining: Prisma.Decimal; costPerUnit: Prisma.Decimal };
+    type BibitAsset = { id: string; name: string; lots: BibitLot[] };
+    const assetsByName = new Map<string, BibitAsset>();
+    for (const transaction of existingTransactions) {
+      const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
+      if (transaction.transactionType !== InvestmentTransactionType.BUY || !metaLot?.lotId) continue;
+      const nameKey = normalizeFundName(transaction.asset.name);
+      const entry = assetsByName.get(nameKey) ?? { id: transaction.assetId, name: transaction.asset.name, lots: [] };
+      entry.lots.push({ lotId: metaLot.lotId, date: transaction.transactionDate, remaining: transaction.quantity, costPerUnit: transaction.quantity.isZero() ? new D(0) : transaction.costBasisAmount.div(transaction.quantity) });
+      assetsByName.set(nameKey, entry);
+    }
+    for (const transaction of existingTransactions) {
+      if (transaction.transactionType !== InvestmentTransactionType.SELL) continue;
+      const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
+      for (const allocation of metaLot?.allocations ?? []) {
+        for (const entry of assetsByName.values()) {
+          const lot = entry.lots.find((candidate) => candidate.lotId === allocation.lotId);
+          if (lot) lot.remaining = lot.remaining.minus(allocation.quantity).gt(0) ? lot.remaining.minus(allocation.quantity) : new D(0);
+        }
+      }
+    }
+    const getAsset = async (name: string): Promise<BibitAsset> => {
+      const key = normalizeFundName(name);
+      const known = assetsByName.get(key);
+      if (known) return known;
+      let asset = await tx.investmentAsset.findFirst({ where: { name, currencyId: account.currencyId, assetType: "MUTUAL_FUND", isActive: true } });
+      if (!asset) asset = await tx.investmentAsset.create({ data: { name, assetType: "MUTUAL_FUND", currencyId: account.currencyId, unitName: "unit" } });
+      const entry = { id: asset.id, name: asset.name, lots: [] as BibitLot[] };
+      assetsByName.set(key, entry);
+      return entry;
+    };
+    for (const row of parsed.rows) {
+      if (importedKeys.has(row.sourceKey)) { skipped += 1; continue; }
+      const assetEntry = await getAsset(row.name);
+      const assetId = assetEntry.id;
+      const holding = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: input.accountId, assetId } } });
+      if (row.type === "BUY" || row.type === "UNIT_DIVIDEND") {
+        const cost = money(row.value);
+        const nextQuantity = (holding?.quantity ?? new D(0)).plus(row.quantity);
+        const nextCost = money((holding?.costBasis ?? new D(0)).plus(cost));
+        const updatedHolding = holding
+          ? await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: nextQuantity, costBasis: nextCost } })
+          : await tx.investmentHolding.create({ data: { accountId: input.accountId, assetId, quantity: row.quantity, costBasis: cost } });
+        const lotId = crypto.randomUUID();
+        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, holdingId: updatedHolding.id, transactionType: InvestmentTransactionType.BUY, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: row.value, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: row.value, netCashAmount: row.value.neg(), costBasisAmount: cost, currencyId: account.currencyId, note: meta(LOT, { lotId, source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName }), status: "IMPORTED" } });
+        const list = assetEntry.lots;
+        list.push({ lotId, date: row.date, remaining: row.quantity, costPerUnit: cost.div(row.quantity) });
+        if (row.type === "UNIT_DIVIDEND") await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: row.nav, grossAmount: row.value, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: row.value, netCashAmount: row.value, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, reinvested: true }) , status: "IMPORTED" } });
+      } else {
+        const availableLots = assetEntry.lots.filter((lot) => lot.date <= row.date && lot.remaining.gt(0)).sort((a, b) => a.date.getTime() - b.date.getTime());
+        let remaining = row.quantity;
+        let soldCost = new D(0);
+        const allocations: Array<{ lotId: string; quantity: string }> = [];
+        for (const lot of availableLots) {
+          if (remaining.lte(0)) break;
+          const quantity = lot.remaining.lt(remaining) ? lot.remaining : remaining;
+          if (quantity.lte(0)) continue;
+          lot.remaining = lot.remaining.minus(quantity);
+          remaining = remaining.minus(quantity);
+          soldCost = soldCost.plus(lot.costPerUnit.mul(quantity));
+          allocations.push({ lotId: lot.lotId, quantity: quantity.toString() });
+        }
+        if (remaining.gt(0)) { warnings.push(`${row.name} · ${row.date.toLocaleDateString("id-ID")}: unit jual melebihi unit beli yang tersedia; transaksi dilewati.`); skipped += 1; continue; }
+        const gross = money(row.value);
+        const cost = money(soldCost);
+        const realized = money(gross.minus(cost));
+        const nextQuantity = (holding?.quantity ?? new D(0)).minus(row.quantity);
+        const nextCost = money((holding?.costBasis ?? new D(0)).minus(cost));
+        const updatedHolding = holding ? await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: (nextQuantity.gt(0) ? nextQuantity : new D(0)), costBasis: (nextCost.gt(0) ? nextCost : new D(0)) } }) : null;
+        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, holdingId: updatedHolding?.id ?? null, transactionType: InvestmentTransactionType.SELL, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: gross, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: gross, netCashAmount: gross, costBasisAmount: cost, realizedGainLoss: realized, currencyId: account.currencyId, note: meta(LOT, { lotId: crypto.randomUUID(), source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, allocations }), status: "IMPORTED" } });
+      }
+      importedKeys.add(row.sourceKey);
+      imported += 1;
+    }
+  });
+  return { imported, skipped, warnings, fileName: input.fileName };
+}
+
+
 export async function importInvestmentPortfolioSnapshot(input: { accountId: string; buffer: Buffer; fileName: string }) {
   const xlsx = await (Function("return import('xlsx')")() as Promise<any>);
   const workbook = xlsx.read(input.buffer, { type: "buffer", cellDates: false });
