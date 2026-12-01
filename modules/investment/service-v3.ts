@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { InvestmentCashMovementType, InvestmentTransactionType, Prisma } from "@prisma/client";
+import { InvestmentAssetType, InvestmentCashMovementType, InvestmentTransactionType, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
 const D = Prisma.Decimal;
@@ -183,8 +183,9 @@ export async function setInvestmentCashBalance(input: { cashAccountId: string; b
   });
 }
 
-async function quote(symbol: string) {
-  const ticker = `${symbol.toUpperCase().replace(/[^A-Z0-9.-]/g, "")}.JK`;
+async function quote(symbol: string, countryCode?: string | null) {
+  const normalizedSymbol = symbol.toUpperCase().replace(/[^A-Z0-9.-]/g, "");
+  const ticker = countryCode?.toUpperCase() === "US" ? normalizedSymbol : `${normalizedSymbol}.JK`;
   const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?range=1d&interval=1d&includePrePost=false`, { headers: { Accept: "application/json" }, cache: "no-store" });
   if (!response.ok) throw new Error(`${symbol}: market data ${response.status}`);
   const body = await response.json() as { chart?: { result?: Array<{ meta?: { regularMarketPrice?: number; regularMarketTime?: number } }> } };
@@ -236,12 +237,75 @@ async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Da
 
 export async function refreshInvestmentStockPrices(input?: { accountId?: string; staleAfterMinutes?: number }) {
   const stale = input?.staleAfterMinutes ?? 15; const cutoff = new Date(Date.now() - stale * 60_000);
-  const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(input?.accountId ? { accountId: input.accountId } : {}), asset: { assetType: "STOCK", symbol: { not: null } } }, include: { asset: true } });
-  const symbols = [...new Set(holdings.filter((h) => !h.priceAsOf || h.priceAsOf < cutoff).map((h) => h.asset.symbol).filter((s): s is string => Boolean(s)))];
+  const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(input?.accountId ? { accountId: input.accountId } : {}), asset: { assetType: { in: ["STOCK", "ETF"] }, symbol: { not: null } } }, include: { asset: true } });
+  const staleHoldings = holdings.filter((h) => !h.priceAsOf || h.priceAsOf < cutoff);
+  const quoteKeys = [...new Set(staleHoldings.map((h) => `${h.asset.symbol!.toUpperCase()}|${h.asset.countryCode?.toUpperCase() || "ID"}`))];
   const updated: Array<{ symbol: string; price: string; asOf: Date }> = []; const errors: Array<{ symbol: string; error: string }> = [];
-  for (const stock of symbols) { try { const q = await quote(stock); const targets = holdings.filter((h) => h.asset.symbol === stock); await prisma.$transaction(targets.map((h) => prisma.investmentHolding.update({ where: { id: h.id }, data: { currentPrice: q.price, priceAsOf: q.asOf } }))); updated.push({ symbol: stock, price: q.price.toString(), asOf: q.asOf }); } catch (e) { errors.push({ symbol: stock, error: e instanceof Error ? e.message : "Unable to refresh price" }); } }
+  for (const key of quoteKeys) {
+    const [symbol, countryCode] = key.split("|");
+    try {
+      const q = await quote(symbol, countryCode);
+      const targets = staleHoldings.filter((h) => h.asset.symbol?.toUpperCase() === symbol && (h.asset.countryCode?.toUpperCase() || "ID") === countryCode);
+      await prisma.$transaction(targets.map((h) => prisma.investmentHolding.update({ where: { id: h.id }, data: { currentPrice: q.price, priceAsOf: q.asOf } })));
+      updated.push({ symbol, price: q.price.toString(), asOf: q.asOf });
+    } catch (e) { errors.push({ symbol, error: e instanceof Error ? e.message : "Unable to refresh price" }); }
+  }
   const mutualFunds = await refreshMutualFundPrices(input?.accountId, cutoff);
-  return { updated: [...updated, ...mutualFunds.updated], errors: [...errors, ...mutualFunds.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint", "Reksadana ID public NAV API"], staleAfterMinutes: stale };
+  return { updated: [...updated, ...mutualFunds.updated], errors: [...errors, ...mutualFunds.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint (ID and US stocks/ETFs)", "Reksadana ID public NAV API"], staleAfterMinutes: stale };
+}
+
+export async function importInvestmentPortfolioSnapshot(input: { accountId: string; buffer: Buffer; fileName: string }) {
+  const xlsx = await (Function("return import('xlsx')")() as Promise<any>);
+  const workbook = xlsx.read(input.buffer, { type: "buffer", cellDates: false });
+  const sheet = workbook.Sheets.Holdings ?? workbook.Sheets[workbook.SheetNames[0]];
+  if (!sheet) throw new Error("The portfolio file has no worksheet.");
+  const rows = xlsx.utils.sheet_to_json(sheet, { defval: null, raw: true }) as Record<string, unknown>[];
+  const normalizeHeader = (value: string) => value.trim().toLowerCase().replace(/[ -]+/g, "_");
+  const parseDate = (value: unknown): Date | null => {
+    if (typeof value === "number" && Number.isFinite(value)) return new Date(Date.UTC(1899, 11, 30) + Math.floor(value) * 86_400_000);
+    if (value instanceof Date && !Number.isNaN(value.getTime())) return new Date(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()));
+    if (typeof value === "string" && value.trim()) { const d = new Date(value.trim()); if (!Number.isNaN(d.getTime())) return d; }
+    return null;
+  };
+  const account = await prisma.investmentAccount.findUnique({ where: { id: input.accountId }, include: { currency: true } });
+  if (!account) throw new Error("Investment account not found.");
+  let imported = 0; let skipped = 0; const warnings: string[] = [];
+  await prisma.$transaction(async (tx) => {
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = Object.fromEntries(Object.entries(rows[index]).map(([key, value]) => [normalizeHeader(key), value]));
+      const line = index + 2;
+      const name = String(row.product_name ?? row.name ?? "").trim();
+      const symbol = String(row.symbol ?? "").trim().toUpperCase() || null;
+      const assetType = String(row.asset_type ?? "").trim().toUpperCase();
+      const allowedTypes = ["STOCK", "ETF", "MUTUAL_FUND", "BOND", "GOLD", "OTHER"];
+      if (!name && !symbol && !assetType) { skipped += 1; continue; }
+      if (!name || !allowedTypes.includes(assetType)) { skipped += 1; warnings.push(`Row ${line}: product name or asset type is invalid.`); continue; }
+      const currencyCode = String(row.currency ?? account.currency.code).trim().toUpperCase();
+      if (currencyCode !== account.currency.code.toUpperCase()) { skipped += 1; warnings.push(`Row ${line}: ${currencyCode} does not match this account's ${account.currency.code} currency.`); continue; }
+      const rawMarket = String(row.market ?? row.country_code ?? (currencyCode === "USD" ? "US" : "ID")).trim().toUpperCase();
+      const countryCode = ["US", "USA", "NYSE", "NASDAQ", "AMEX"].includes(rawMarket) ? "US" : ["ID", "IDX", "INDONESIA"].includes(rawMarket) ? "ID" : rawMarket;
+      const enteredUnit = String(row.unit_name ?? (assetType === "STOCK" && countryCode === "ID" ? "lot" : assetType === "MUTUAL_FUND" ? "unit" : assetType === "GOLD" ? "gram" : "share")).trim().toLowerCase();
+      const enteredQuantity = Number(row.quantity);
+      const averageBuyPrice = Number(row.average_buy_price ?? row.buy_price);
+      const currentPrice = Number(row.current_price ?? row.market_price ?? row.nav);
+      if (!Number.isFinite(enteredQuantity) || enteredQuantity <= 0 || !Number.isFinite(averageBuyPrice) || averageBuyPrice <= 0 || !Number.isFinite(currentPrice) || currentPrice <= 0) { skipped += 1; warnings.push(`Row ${line}: quantity, average buy price, and current price must be greater than zero.`); continue; }
+      const quantity = assetType === "STOCK" && countryCode !== "US" && ["lot", "lots"].includes(enteredUnit) ? new D(enteredQuantity).mul(100) : new D(enteredQuantity);
+      const openingDate = parseDate(row.opening_date ?? row.date) ?? new Date();
+      const priceAsOf = parseDate(row.price_as_of) ?? openingDate;
+      let asset = await tx.investmentAsset.findFirst({ where: { ...(symbol ? { symbol } : { name }), currencyId: account.currencyId, assetType: assetType as InvestmentAssetType, countryCode: ["STOCK", "ETF"].includes(assetType) ? countryCode : null, isActive: true } });
+      if (!asset) asset = await tx.investmentAsset.create({ data: { symbol, name, assetType: assetType as InvestmentAssetType, countryCode: ["STOCK", "ETF"].includes(assetType) ? countryCode : null, currencyId: account.currencyId, unitName: ["STOCK", "ETF"].includes(assetType) ? "share" : enteredUnit || "unit" } });
+      const existingHolding = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: input.accountId, assetId: asset.id } } });
+      if (existingHolding && !existingHolding.quantity.isZero()) { skipped += 1; warnings.push(`Row ${line}: ${name} already has a position; use a regular Buy transaction to add to it.`); continue; }
+      const costBasis = money(quantity.mul(averageBuyPrice));
+      const holding = existingHolding
+        ? await tx.investmentHolding.update({ where: { id: existingHolding.id }, data: { quantity, costBasis, currentPrice: new D(currentPrice), priceAsOf } })
+        : await tx.investmentHolding.create({ data: { accountId: input.accountId, assetId: asset.id, quantity, costBasis, currentPrice: new D(currentPrice), priceAsOf } });
+      const lotId = crypto.randomUUID();
+      await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId: asset.id, holdingId: holding.id, transactionType: InvestmentTransactionType.BUY, transactionDate: openingDate, quantity, unitPrice: averageBuyPrice, grossAmount: costBasis, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: costBasis, netCashAmount: costBasis.neg(), costBasisAmount: costBasis, currencyId: account.currencyId, note: meta(LOT, { lotId, source: "OPENING_BALANCE", sourceFile: input.fileName }), status: "OPENING_BALANCE" } });
+      imported += 1;
+    }
+  });
+  return { imported, skipped, warnings };
 }
 
 export async function importInvestmentWorkbook(input: { accountId: string; buffer: Buffer; fileName: string }) {
