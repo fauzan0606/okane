@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { InvestmentAccountType, InvestmentAssetType, InvestmentTransactionType, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { addDefaultFeeRules, createInvestmentProvider } from "@/modules/investment/service";
-import { createInvestmentTransactionV3, getInvestmentAccountLedger, importInvestmentDividendWorkbook, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
+import { createInvestmentTransactionV3, getInvestmentAccountLedger, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
 
 const D = Prisma.Decimal;
 function serialize<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
@@ -67,6 +67,12 @@ export async function POST(request: Request) {
         const file = form.get("file");
         if (!accountId || !(file instanceof File)) return NextResponse.json({ error: "Account and Excel file are required." }, { status: 400 });
         return NextResponse.json(serialize(await importInvestmentDividendWorkbook({ accountId, buffer: Buffer.from(await file.arrayBuffer()), fileName: file.name })));
+      }
+      if (action === "portfolio.snapshot.import") {
+        const accountId = String(form.get("accountId") || "");
+        const file = form.get("file");
+        if (!accountId || !(file instanceof File)) return NextResponse.json({ error: "Account and portfolio file are required." }, { status: 400 });
+        return NextResponse.json(serialize(await importInvestmentPortfolioSnapshot({ accountId, buffer: Buffer.from(await file.arrayBuffer()), fileName: file.name })));
       }
       if (action !== "import.excel") return NextResponse.json({ error: "Unknown investment upload action." }, { status: 400 });
       const accountId = String(form.get("accountId") || "");
@@ -176,11 +182,12 @@ export async function POST(request: Request) {
       const assetType = String(body.assetType || "STOCK") as InvestmentAssetType;
       const currencyId = String(body.currencyId || "");
       if (!accountId || !symbol || !currencyId) return NextResponse.json({ error: "Account, asset symbol and currency are required." }, { status: 400 });
-      const account = await prisma.investmentAccount.findUnique({ where: { id: accountId } });
+      const account = await prisma.investmentAccount.findUnique({ where: { id: accountId }, include: { currency: true } });
       if (!account) return NextResponse.json({ error: "Investment account not found." }, { status: 404 });
-      const existing = await prisma.investmentAsset.findFirst({ where: { symbol, currencyId } });
+      const countryCode = String(body.countryCode || body.market || (account.currency.code.toUpperCase() === "USD" ? "US" : "ID")).toUpperCase();
+      const existing = await prisma.investmentAsset.findFirst({ where: { symbol, currencyId, countryCode, assetType } });
       if (existing) return NextResponse.json(serialize(existing));
-      const asset = await prisma.investmentAsset.create({ data: { symbol, name: String(body.name || symbol).trim(), assetType, currencyId, unitName: String(body.unitName || (assetType === "STOCK" ? "share" : "unit")).trim() } });
+      const asset = await prisma.investmentAsset.create({ data: { symbol, name: String(body.name || symbol).trim(), assetType, countryCode: ["STOCK", "ETF"].includes(assetType) ? countryCode : null, currencyId, unitName: String(body.unitName || (assetType === "STOCK" ? "share" : "unit")).trim() } });
       return NextResponse.json(serialize(asset));
     }
 
