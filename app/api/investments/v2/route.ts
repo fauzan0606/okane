@@ -5,6 +5,7 @@ import { addDefaultFeeRules, createInvestmentProvider } from "@/modules/investme
 import { createInvestmentTransactionV3, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
 
 const D = Prisma.Decimal;
+export const maxDuration = 60;
 function serialize<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 function sellFeePctFromNote(note: string | null | undefined) {
   try {

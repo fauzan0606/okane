@@ -435,7 +435,7 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
       importedKeys.add(row.sourceKey);
       imported += 1;
     }
-  });
+  }, { maxWait: 10_000, timeout: 30_000 });
   return { imported, skipped, warnings, fileName: input.fileName };
 }
 
