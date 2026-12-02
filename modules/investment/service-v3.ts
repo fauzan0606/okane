@@ -360,70 +360,103 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
   try { accountNote = account.note ? JSON.parse(account.note) as { investmentType?: string } : {}; } catch { /* Invalid account metadata is handled by the explicit type check below. */ }
   if (!account.provider.name.toLowerCase().includes("bibit") || accountNote.investmentType !== "MUTUAL_FUND") throw new Error("Pilih akun reksa dana Bibit untuk mengimpor PDF ini.");
   if (account.currency.code.toUpperCase() !== "IDR") throw new Error("PDF Bibit Mutual Fund hanya dapat diimpor ke akun IDR.");
-  const existingTransactions = await prisma.investmentTransaction.findMany({ where: { accountId: input.accountId }, include: { asset: { select: { name: true } } }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
+  const existingTransactions = await prisma.investmentTransaction.findMany({ where: { accountId: input.accountId }, include: { asset: { select: { name: true, assetType: true } } }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
   const existingBibitOnly = existingTransactions.every((transaction) => transaction.status === "IMPORTED" && (readMeta<BibitPdfMeta>(transaction.note, LOT)?.source === "BIBIT_PDF" || readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.source === "BIBIT_PDF"));
   if ((existingTransactions.length && !existingBibitOnly) || (!existingTransactions.length && account.holdings.length)) throw new Error("Akun ini sudah berisi posisi atau transaksi. Impor PDF Bibit ke akun reksa dana Bibit yang masih kosong agar saldo tidak tercatat ganda.");
   const importedKeys = new Set(existingTransactions.flatMap((transaction) => [readMeta<BibitPdfMeta>(transaction.note, LOT)?.sourceKey, readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.sourceKey].filter((key): key is string => Boolean(key))));
-  let imported = 0;
   let skipped = 0;
   const warnings = [...parsed.warnings];
+  const pendingRows = parsed.rows.filter((row) => {
+    if (importedKeys.has(row.sourceKey)) { skipped += 1; return false; }
+    return true;
+  });
+
+  type BibitLot = { lotId: string; date: Date; remaining: Prisma.Decimal; costPerUnit: Prisma.Decimal };
+  type BibitAsset = { id: string; name: string; lots: BibitLot[] };
+  type AssetSpec = { name: string; assetType: InvestmentAssetType };
+  const assetSpecs = new Map<string, AssetSpec>();
+  for (const row of pendingRows) {
+    const spec = row.type === "CASHBACK"
+      ? { name: "Cashback", assetType: InvestmentAssetType.OTHER }
+      : { name: row.name, assetType: InvestmentAssetType.MUTUAL_FUND };
+    assetSpecs.set(`${spec.assetType}:${normalizeFundName(spec.name)}`, spec);
+  }
+  const assetIdByKey = new Map<string, string>();
+  for (const transaction of existingTransactions) {
+    assetIdByKey.set(`${transaction.asset.assetType}:${normalizeFundName(transaction.asset.name)}`, transaction.assetId);
+  }
+  const missingSpecs = [...assetSpecs.entries()].filter(([key]) => !assetIdByKey.has(key)).map(([, spec]) => spec);
+  if (missingSpecs.length) {
+    const names = [...new Set(missingSpecs.map((spec) => spec.name))];
+    const matches = await prisma.investmentAsset.findMany({ where: { name: { in: names }, currencyId: account.currencyId, assetType: { in: [InvestmentAssetType.MUTUAL_FUND, InvestmentAssetType.OTHER] }, isActive: true }, select: { id: true, name: true, assetType: true } });
+    for (const asset of matches) assetIdByKey.set(`${asset.assetType}:${normalizeFundName(asset.name)}`, asset.id);
+    const toCreate = missingSpecs.filter((spec) => !assetIdByKey.has(`${spec.assetType}:${normalizeFundName(spec.name)}`));
+    if (toCreate.length) {
+      await prisma.investmentAsset.createMany({ data: toCreate.map((spec) => ({ name: spec.name, assetType: spec.assetType, currencyId: account.currencyId, unitName: spec.assetType === InvestmentAssetType.OTHER ? "item" : "unit" })) });
+      const created = await prisma.investmentAsset.findMany({ where: { name: { in: [...new Set(toCreate.map((spec) => spec.name))] }, currencyId: account.currencyId, assetType: { in: [InvestmentAssetType.MUTUAL_FUND, InvestmentAssetType.OTHER] }, isActive: true }, select: { id: true, name: true, assetType: true } });
+      for (const asset of created) assetIdByKey.set(`${asset.assetType}:${normalizeFundName(asset.name)}`, asset.id);
+    }
+  }
+  for (const [key] of assetSpecs) if (!assetIdByKey.has(key)) throw new Error("Unable to resolve a mutual fund asset from the Bibit PDF.");
+
+  const assetsByName = new Map<string, BibitAsset>();
+  const lotsById = new Map<string, BibitLot>();
+  for (const transaction of existingTransactions) {
+    const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
+    if (transaction.transactionType !== InvestmentTransactionType.BUY || !metaLot?.lotId) continue;
+    const nameKey = normalizeFundName(transaction.asset.name);
+    const entry = assetsByName.get(nameKey) ?? { id: transaction.assetId, name: transaction.asset.name, lots: [] };
+    const lot = { lotId: metaLot.lotId, date: transaction.transactionDate, remaining: transaction.quantity, costPerUnit: transaction.quantity.isZero() ? new D(0) : transaction.costBasisAmount.div(transaction.quantity) };
+    entry.lots.push(lot);
+    lotsById.set(lot.lotId, lot);
+    assetsByName.set(nameKey, entry);
+  }
+  for (const transaction of existingTransactions) {
+    if (transaction.transactionType !== InvestmentTransactionType.SELL) continue;
+    const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
+    for (const allocation of metaLot?.allocations ?? []) {
+      const lot = lotsById.get(allocation.lotId);
+      if (lot) lot.remaining = lot.remaining.minus(allocation.quantity).gt(0) ? lot.remaining.minus(allocation.quantity) : new D(0);
+    }
+  }
+  for (const row of pendingRows) {
+    if (row.type === "CASHBACK") continue;
+    const key = normalizeFundName(row.name);
+    if (!assetsByName.has(key)) assetsByName.set(key, { id: assetIdByKey.get(`${InvestmentAssetType.MUTUAL_FUND}:${key}`)!, name: row.name, lots: [] });
+  }
+  const fundAssetIds = [...new Set(pendingRows.filter((row) => row.type !== "CASHBACK").map((row) => assetIdByKey.get(`${InvestmentAssetType.MUTUAL_FUND}:${normalizeFundName(row.name)}`)!).filter(Boolean))];
+  let imported = 0;
+  const transactionData: Prisma.InvestmentTransactionCreateManyInput[] = [];
   await prisma.$transaction(async (tx) => {
-    type BibitLot = { lotId: string; date: Date; remaining: Prisma.Decimal; costPerUnit: Prisma.Decimal };
-    type BibitAsset = { id: string; name: string; lots: BibitLot[] };
-    const assetsByName = new Map<string, BibitAsset>();
-    for (const transaction of existingTransactions) {
-      const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
-      if (transaction.transactionType !== InvestmentTransactionType.BUY || !metaLot?.lotId) continue;
-      const nameKey = normalizeFundName(transaction.asset.name);
-      const entry = assetsByName.get(nameKey) ?? { id: transaction.assetId, name: transaction.asset.name, lots: [] };
-      entry.lots.push({ lotId: metaLot.lotId, date: transaction.transactionDate, remaining: transaction.quantity, costPerUnit: transaction.quantity.isZero() ? new D(0) : transaction.costBasisAmount.div(transaction.quantity) });
-      assetsByName.set(nameKey, entry);
-    }
-    for (const transaction of existingTransactions) {
-      if (transaction.transactionType !== InvestmentTransactionType.SELL) continue;
-      const metaLot = readMeta<BibitPdfMeta>(transaction.note, LOT);
-      for (const allocation of metaLot?.allocations ?? []) {
-        for (const entry of assetsByName.values()) {
-          const lot = entry.lots.find((candidate) => candidate.lotId === allocation.lotId);
-          if (lot) lot.remaining = lot.remaining.minus(allocation.quantity).gt(0) ? lot.remaining.minus(allocation.quantity) : new D(0);
-        }
-      }
-    }
-    const getAsset = async (name: string, assetType: InvestmentAssetType = InvestmentAssetType.MUTUAL_FUND): Promise<BibitAsset> => {
-      const key = normalizeFundName(name);
-      const known = assetsByName.get(key);
-      if (known) return known;
-      let asset = await tx.investmentAsset.findFirst({ where: { name, currencyId: account.currencyId, assetType, isActive: true } });
-      if (!asset) asset = await tx.investmentAsset.create({ data: { name, assetType, currencyId: account.currencyId, unitName: assetType === InvestmentAssetType.OTHER ? "item" : "unit" } });
-      const entry = { id: asset.id, name: asset.name, lots: [] as BibitLot[] };
-      assetsByName.set(key, entry);
-      return entry;
+    const existingHoldings = fundAssetIds.length ? await tx.investmentHolding.findMany({ where: { accountId: input.accountId, assetId: { in: fundAssetIds } } }) : [];
+    type BibitHoldingState = { id: string; assetId: string; quantity: Prisma.Decimal; costBasis: Prisma.Decimal; touched: boolean };
+    const holdingsByAsset = new Map<string, BibitHoldingState>(existingHoldings.map((holding) => [holding.assetId, { id: holding.id, assetId: holding.assetId, quantity: holding.quantity, costBasis: holding.costBasis, touched: false }]));
+    const holdingFor = (assetId: string) => {
+      const current = holdingsByAsset.get(assetId);
+      if (current) return current;
+      const created = { id: crypto.randomUUID(), assetId, quantity: new D(0), costBasis: new D(0), touched: false };
+      holdingsByAsset.set(assetId, created);
+      return created;
     };
-    for (const row of parsed.rows) {
-      if (importedKeys.has(row.sourceKey)) { skipped += 1; continue; }
+    for (const row of pendingRows) {
       if (row.type === "CASHBACK") {
-        const cashbackAsset = await getAsset("Cashback", InvestmentAssetType.OTHER);
+        const assetId = assetIdByKey.get(`${InvestmentAssetType.OTHER}:${normalizeFundName("Cashback")}`)!;
         const amount = money(row.value);
-        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId: cashbackAsset.id, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: new D(0), grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" } });
-        importedKeys.add(row.sourceKey);
+        transactionData.push({ accountId: input.accountId, assetId, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: new D(0), grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" });
         imported += 1;
         continue;
       }
-      const assetEntry = await getAsset(row.name);
-      const assetId = assetEntry.id;
-      const holding = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: input.accountId, assetId } } });
+      const assetEntry = assetsByName.get(normalizeFundName(row.name))!;
+      const holding = holdingFor(assetEntry.id);
       if (row.type === "BUY" || row.type === "UNIT_DIVIDEND") {
         const cost = money(row.value);
-        const nextQuantity = (holding?.quantity ?? new D(0)).plus(row.quantity);
-        const nextCost = money((holding?.costBasis ?? new D(0)).plus(cost));
-        const updatedHolding = holding
-          ? await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: nextQuantity, costBasis: nextCost } })
-          : await tx.investmentHolding.create({ data: { accountId: input.accountId, assetId, quantity: row.quantity, costBasis: cost } });
+        holding.quantity = holding.quantity.plus(row.quantity);
+        holding.costBasis = money(holding.costBasis.plus(cost));
+        holding.touched = true;
         const lotId = crypto.randomUUID();
-        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, holdingId: updatedHolding.id, transactionType: InvestmentTransactionType.BUY, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: row.value, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: row.value, netCashAmount: row.value.neg(), costBasisAmount: cost, currencyId: account.currencyId, note: meta(LOT, { lotId, source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName }), status: "IMPORTED" } });
-        const list = assetEntry.lots;
-        list.push({ lotId, date: row.date, remaining: row.quantity, costPerUnit: cost.div(row.quantity) });
-        if (row.type === "UNIT_DIVIDEND") await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: row.nav, grossAmount: row.value, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: row.value, netCashAmount: row.value, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, reinvested: true }) , status: "IMPORTED" } });
+        transactionData.push({ accountId: input.accountId, assetId: assetEntry.id, holdingId: holding.id, transactionType: InvestmentTransactionType.BUY, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: row.value, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: row.value, netCashAmount: row.value.neg(), costBasisAmount: cost, currencyId: account.currencyId, note: meta(LOT, { lotId, source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName }), status: "IMPORTED" });
+        assetEntry.lots.push({ lotId, date: row.date, remaining: row.quantity, costPerUnit: cost.div(row.quantity) });
+        if (row.type === "UNIT_DIVIDEND") transactionData.push({ accountId: input.accountId, assetId: assetEntry.id, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: row.nav, grossAmount: row.value, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: row.value, netCashAmount: row.value, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, reinvested: true }), status: "IMPORTED" });
       } else {
         const availableLots = assetEntry.lots.filter((lot) => lot.date <= row.date && lot.remaining.gt(0)).sort((a, b) => a.date.getTime() - b.date.getTime());
         let remaining = row.quantity;
@@ -442,14 +475,20 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
         const gross = money(row.value);
         const cost = money(soldCost);
         const realized = money(gross.minus(cost));
-        const nextQuantity = (holding?.quantity ?? new D(0)).minus(row.quantity);
-        const nextCost = money((holding?.costBasis ?? new D(0)).minus(cost));
-        const updatedHolding = holding ? await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: (nextQuantity.gt(0) ? nextQuantity : new D(0)), costBasis: (nextCost.gt(0) ? nextCost : new D(0)) } }) : null;
-        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId, holdingId: updatedHolding?.id ?? null, transactionType: InvestmentTransactionType.SELL, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: gross, feeAmount: 0, taxAmount: 0, otherCharges: 0, totalCashAmount: gross, netCashAmount: gross, costBasisAmount: cost, realizedGainLoss: realized, currencyId: account.currencyId, note: meta(LOT, { lotId: crypto.randomUUID(), source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, allocations }), status: "IMPORTED" } });
+        const nextQuantity = holding.quantity.minus(row.quantity);
+        const nextCost = holding.costBasis.minus(cost);
+        holding.quantity = nextQuantity.gt(0) ? nextQuantity : new D(0);
+        holding.costBasis = nextCost.gt(0) ? nextCost : new D(0);
+        holding.touched = true;
+        transactionData.push({ accountId: input.accountId, assetId: assetEntry.id, holdingId: holding.id, transactionType: InvestmentTransactionType.SELL, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: gross, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: gross, netCashAmount: gross, costBasisAmount: cost, realizedGainLoss: realized, currencyId: account.currencyId, note: meta(LOT, { lotId: crypto.randomUUID(), source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, allocations }), status: "IMPORTED" });
       }
-      importedKeys.add(row.sourceKey);
       imported += 1;
     }
+    for (const holding of holdingsByAsset.values()) {
+      if (!holding.touched) continue;
+      await tx.investmentHolding.upsert({ where: { accountId_assetId: { accountId: input.accountId, assetId: holding.assetId } }, create: { id: holding.id, accountId: input.accountId, assetId: holding.assetId, quantity: holding.quantity, costBasis: holding.costBasis }, update: { quantity: holding.quantity, costBasis: holding.costBasis } });
+    }
+    for (let start = 0; start < transactionData.length; start += 250) await tx.investmentTransaction.createMany({ data: transactionData.slice(start, start + 250) });
   }, { maxWait: 10_000, timeout: 30_000 });
   return { imported, skipped, warnings, fileName: input.fileName };
 }
