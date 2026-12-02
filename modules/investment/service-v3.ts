@@ -147,7 +147,7 @@ export async function getInvestmentAccountLedger(accountId: string) {
     }),
     prisma.investmentTransaction.findMany({
       where: { accountId, transactionType: InvestmentTransactionType.DIVIDEND },
-      select: { id: true, transactionDate: true, netCashAmount: true, asset: { include: { currency: true } } },
+      select: { id: true, transactionDate: true, netCashAmount: true, note: true, asset: { include: { currency: true } } },
       orderBy: [{ transactionDate: "desc" }, { createdAt: "desc" }],
     }),
     prisma.investmentTransaction.findMany({
@@ -168,7 +168,7 @@ export async function getInvestmentAccountLedger(accountId: string) {
     const minSell = b.quantity.isZero() ? new D(0) : b.costBasisAmount.div(b.quantity).div(new D(99.71).div(100));
     return { id: b.id, lotId, transactionDate: b.transactionDate, asset: b.asset, quantity: b.quantity, soldQuantity: sold, remainingQuantity: remaining, unitPrice: b.unitPrice, totalCost: b.costBasisAmount, minimumSellPrice: money(minSell), currentPrice: p?.price ?? null, priceAsOf: p?.asOf ?? null, currentValue: money(currentValue), unrealizedGainLoss: money(currentValue.minus(remainingCost)), sales };
   });
-  return { account, rows, dividends, fees, summary: { openLots: rows.filter((r) => r.remainingQuantity.gt(0)).length, openQuantity: rows.reduce((s, r) => s.plus(r.remainingQuantity), new D(0)), realizedGainLoss: sells.reduce((s, t) => s.plus(t.realizedGainLoss ?? 0), new D(0)) } };
+  return { account, rows, dividends: dividends.map(({ note, ...dividend }) => ({ ...dividend, description: readMeta<{ kind?: string }>(note, "__OKANE_BIBIT_PDF__:")?.kind === "CASHBACK" ? "Cashback" : "Dividend" })), fees, summary: { openLots: rows.filter((r) => r.remainingQuantity.gt(0)).length, openQuantity: rows.reduce((s, r) => s.plus(r.remainingQuantity), new D(0)), realizedGainLoss: sells.reduce((s, t) => s.plus(t.realizedGainLoss ?? 0), new D(0)) } };
 }
 
 export async function setInvestmentCashBalance(input: { cashAccountId: string; balance: number; date: Date; note?: string }) {
@@ -255,8 +255,8 @@ export async function refreshInvestmentStockPrices(input?: { accountId?: string;
 }
 
 const BIBIT_PDF = "__OKANE_BIBIT_PDF__:";
-type BibitPdfRow = { date: Date; name: string; type: "BUY" | "SELL" | "UNIT_DIVIDEND"; quantity: Prisma.Decimal; nav: Prisma.Decimal; value: Prisma.Decimal; sourceKey: string; rowNumber: number };
-type BibitPdfMeta = { source?: string; sourceKey?: string; lotId?: string; allocations?: Array<{ lotId: string; quantity: string }> };
+type BibitPdfRow = { date: Date; name: string; type: "BUY" | "SELL" | "UNIT_DIVIDEND" | "CASHBACK"; quantity: Prisma.Decimal; nav: Prisma.Decimal; value: Prisma.Decimal; sourceKey: string; rowNumber: number };
+type BibitPdfMeta = { source?: string; sourceKey?: string; lotId?: string; kind?: string; allocations?: Array<{ lotId: string; quantity: string }> };
 
 async function parseBibitTransactionPdf(buffer: Buffer) {
   if (buffer.length < 8 || buffer.subarray(0, 5).toString("ascii") !== "%PDF-") throw new Error("File ini bukan PDF yang valid.");
@@ -317,7 +317,14 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
         rowNumber += 1;
         previous = { date: parseBibitDate(dateCell.text)!, name: columns.name.join(" ").trim(), type: columns.type.join(" ").trim(), unit: columns.unit.join(" ").trim(), nav: columns.nav.join(" ").trim(), buy: columns.buy.join(" ").trim(), sell: columns.sell.join(" ").trim(), rowNumber };
         const type = previous.type.toLowerCase();
-        if (type === "buy" || type === "sell" || type === "unit dividend") {
+        if (type === "cashback") {
+          const amount = [numberValue(previous.buy), numberValue(previous.sell)].find((value) => value != null && value > 0);
+          if (amount == null) {
+            warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: nilai cashback tidak ditemukan dan dilewati.`);
+            continue;
+          }
+          output.push({ date: previous.date, name: "Cashback", type: "CASHBACK", quantity: new D(0), nav: new D(0), value: new D(amount), sourceKey: "", rowNumber });
+        } else if (type === "buy" || type === "sell" || type === "unit dividend") {
           const quantity = numberValue(previous.unit);
           const nav = numberValue(previous.nav);
           const value = numberValue(type === "sell" ? previous.sell : previous.buy);
@@ -382,18 +389,26 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
         }
       }
     }
-    const getAsset = async (name: string): Promise<BibitAsset> => {
+    const getAsset = async (name: string, assetType: InvestmentAssetType = InvestmentAssetType.MUTUAL_FUND): Promise<BibitAsset> => {
       const key = normalizeFundName(name);
       const known = assetsByName.get(key);
       if (known) return known;
-      let asset = await tx.investmentAsset.findFirst({ where: { name, currencyId: account.currencyId, assetType: "MUTUAL_FUND", isActive: true } });
-      if (!asset) asset = await tx.investmentAsset.create({ data: { name, assetType: "MUTUAL_FUND", currencyId: account.currencyId, unitName: "unit" } });
+      let asset = await tx.investmentAsset.findFirst({ where: { name, currencyId: account.currencyId, assetType, isActive: true } });
+      if (!asset) asset = await tx.investmentAsset.create({ data: { name, assetType, currencyId: account.currencyId, unitName: assetType === InvestmentAssetType.OTHER ? "item" : "unit" } });
       const entry = { id: asset.id, name: asset.name, lots: [] as BibitLot[] };
       assetsByName.set(key, entry);
       return entry;
     };
     for (const row of parsed.rows) {
       if (importedKeys.has(row.sourceKey)) { skipped += 1; continue; }
+      if (row.type === "CASHBACK") {
+        const cashbackAsset = await getAsset("Cashback", InvestmentAssetType.OTHER);
+        const amount = money(row.value);
+        await tx.investmentTransaction.create({ data: { accountId: input.accountId, assetId: cashbackAsset.id, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: new D(0), grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" } });
+        importedKeys.add(row.sourceKey);
+        imported += 1;
+        continue;
+      }
       const assetEntry = await getAsset(row.name);
       const assetId = assetEntry.id;
       const holding = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: input.accountId, assetId } } });
