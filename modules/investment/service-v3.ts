@@ -253,6 +253,49 @@ async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Da
   return { updated, errors, unmatched };
 }
 
+async function refreshBrimoGoldPrices(accountId: string | undefined, cutoff: Date) {
+  const holdings = await prisma.investmentHolding.findMany({
+    where: { quantity: { gt: 0 }, ...(accountId ? { accountId } : {}), asset: { assetType: "GOLD", isActive: true }, account: { provider: { name: { contains: "Brimo", mode: "insensitive" } } } },
+    include: { asset: { include: { currency: true } }, account: { include: { provider: true } } },
+  });
+  const staleHoldings = holdings.filter((holding) => holding.asset.currency.code === "IDR" && (!holding.priceAsOf || holding.priceAsOf < cutoff));
+  if (!staleHoldings.length) return { updated: [] as Array<{ symbol: string; price: string; asOf: Date }>, errors: [] as Array<{ symbol: string; error: string }> };
+
+  const symbol = "BRImo Gold";
+  try {
+    const response = await fetch("https://logam-mulia-api.iamutaki.workers.dev/api/prices/pegadaian?refresh=true", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`Pegadaian gold price source returned ${response.status}.`);
+    const payload = await response.json() as {
+      success?: boolean;
+      timestamp?: string;
+      data?: Array<{ material?: string; currency?: string; weight?: number; weightUnit?: string; buybackPrice?: number; recordedDate?: string }>;
+    };
+    const quotes = (payload.data ?? []).filter((row) =>
+      row.material?.toLowerCase() === "gold" &&
+      row.currency?.toUpperCase() === "IDR" &&
+      Number(row.weight) > 0 &&
+      Number(row.buybackPrice) > 0 &&
+      (row.weightUnit?.toLowerCase() === "gram" || row.weightUnit?.toLowerCase() === "gr"),
+    );
+    const quote = quotes.find((row) => Number(row.weight) === 0.01) ?? quotes[0];
+    if (!payload.success || !quote) throw new Error("Pegadaian buyback price is unavailable.");
+    const price = new D(Number(quote.buybackPrice)).div(Number(quote.weight));
+    const parsedTimestamp = payload.timestamp ? new Date(payload.timestamp) : quote.recordedDate ? new Date(`${quote.recordedDate}T12:00:00.000Z`) : new Date();
+    const asOf = Number.isNaN(parsedTimestamp.getTime()) ? new Date() : parsedTimestamp;
+    await prisma.$transaction(staleHoldings.map((holding) => prisma.investmentHolding.update({
+      where: { id: holding.id },
+      data: { currentPrice: price, priceAsOf: asOf },
+    })));
+    return { updated: [{ symbol, price: price.toString(), asOf }], errors: [] as Array<{ symbol: string; error: string }> };
+  } catch (error) {
+    return { updated: [] as Array<{ symbol: string; price: string; asOf: Date }>, errors: [{ symbol, error: error instanceof Error ? error.message : "Unable to refresh Pegadaian gold price." }] };
+  }
+}
+
 export async function refreshInvestmentStockPrices(input?: { accountId?: string; staleAfterMinutes?: number }) {
   const stale = input?.staleAfterMinutes ?? 15; const cutoff = new Date(Date.now() - stale * 60_000);
   const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(input?.accountId ? { accountId: input.accountId } : {}), asset: { assetType: { in: ["STOCK", "ETF"] }, symbol: { not: null } } }, include: { asset: true } });
@@ -269,7 +312,8 @@ export async function refreshInvestmentStockPrices(input?: { accountId?: string;
     } catch (e) { errors.push({ symbol, error: e instanceof Error ? e.message : "Unable to refresh price" }); }
   }
   const mutualFunds = await refreshMutualFundPrices(input?.accountId, cutoff);
-  return { updated: [...updated, ...mutualFunds.updated], errors: [...errors, ...mutualFunds.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint (ID and US stocks/ETFs)", "Reksadana ID public NAV API"], staleAfterMinutes: stale };
+  const brimoGold = await refreshBrimoGoldPrices(input?.accountId, cutoff);
+  return { updated: [...updated, ...mutualFunds.updated, ...brimoGold.updated], errors: [...errors, ...mutualFunds.errors, ...brimoGold.errors], unmatched: mutualFunds.unmatched, sources: ["Yahoo Finance chart endpoint (ID and US stocks/ETFs)", "Reksadana ID public NAV API", "Pegadaian Tabungan Emas buyback price via Logam Mulia API"], staleAfterMinutes: stale };
 }
 
 const BIBIT_PDF = "__OKANE_BIBIT_PDF__:";
