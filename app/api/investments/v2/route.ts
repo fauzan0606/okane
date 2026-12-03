@@ -292,6 +292,48 @@ export async function POST(request: Request) {
       return NextResponse.json(serialize(result));
     }
 
+    if (action === "gold.transaction.update") {
+      const transactionId = String(body.transactionId || "");
+      const quantity = Number(body.quantity || 0);
+      const totalAmount = Number(body.totalAmount || 0);
+      const transactionDate = new Date(body.transactionDate);
+      if (!transactionId || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(totalAmount) || totalAmount <= 0 || Number.isNaN(transactionDate.getTime())) return NextResponse.json({ error: "Tanggal, jumlah gram, dan harga total harus valid." }, { status: 400 });
+      const target = await prisma.investmentTransaction.findUnique({ where: { id: transactionId }, include: { account: { include: { provider: true } }, asset: true, holding: true, cashMovements: true } });
+      if (!target || target.transactionType !== InvestmentTransactionType.BUY || target.asset.assetType !== InvestmentAssetType.GOLD || !target.account.provider.name.toLowerCase().includes("brimo")) return NextResponse.json({ error: "Transaksi pembelian emas BRImo tidak ditemukan." }, { status: 404 });
+      const note = target.note || "";
+      const lotMarker = "__OKANE_LOT__";
+      const lotStart = note.indexOf(lotMarker);
+      let lotId = target.id;
+      if (lotStart >= 0) {
+        try { const raw = note.slice(lotStart + lotMarker.length); const end = raw.indexOf("}"); lotId = (JSON.parse(end >= 0 ? raw.slice(0, end + 1) : raw) as { lotId?: string }).lotId || target.id; } catch { /* Fall back to transaction id for older lots. */ }
+      }
+      const sales = await prisma.investmentTransaction.findMany({ where: { accountId: target.accountId, assetId: target.assetId, transactionType: InvestmentTransactionType.SELL }, select: { note: true } });
+      if (sales.some(sale => (sale.note || "").includes(`\"lotId\":\"${lotId}\"`))) return NextResponse.json({ error: "Pembelian ini sudah terkait dengan penjualan. Hapus atau koreksi penjualannya terlebih dahulu." }, { status: 409 });
+      const total = new D(totalAmount).toDecimalPlaces(2);
+      const grams = new D(quantity);
+      const unitPrice = total.div(grams);
+      const result = await prisma.$transaction(async tx => {
+        const holding = target.holdingId ? await tx.investmentHolding.findUnique({ where: { id: target.holdingId } }) : null;
+        if (holding && holding.quantity.lt(target.quantity)) throw new Error("Pembelian ini tidak dapat diedit karena gram emasnya sudah terpakai.");
+        const cashDelta = total.minus(target.totalCashAmount);
+        if (target.fundingWalletId) {
+          const wallet = await tx.wallet.findUnique({ where: { id: target.fundingWalletId } });
+          if (!wallet) throw new Error("Wallet pembayaran tidak ditemukan.");
+          if (cashDelta.gt(0) && wallet.currentBalance.lt(cashDelta)) throw new Error("Saldo wallet tidak cukup untuk menambah nilai pembelian.");
+          await tx.wallet.update({ where: { id: wallet.id }, data: { currentBalance: cashDelta.gt(0) ? { decrement: cashDelta } : { increment: cashDelta.neg() } } });
+        } else if (target.fundingCashAccountId) {
+          const cash = await tx.investmentCashAccount.findUnique({ where: { id: target.fundingCashAccountId } });
+          if (!cash) throw new Error("Saldo kas investasi tidak ditemukan.");
+          if (cashDelta.gt(0) && cash.balance.lt(cashDelta)) throw new Error("Saldo kas tidak cukup untuk menambah nilai pembelian.");
+          await tx.investmentCashAccount.update({ where: { id: cash.id }, data: { balance: cashDelta.gt(0) ? { decrement: cashDelta } : { increment: cashDelta.neg() } } });
+        }
+        if (holding) await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: holding.quantity.minus(target.quantity).plus(grams), costBasis: holding.costBasis.minus(target.costBasisAmount).plus(total) } });
+        await tx.investmentCashMovement.updateMany({ where: { investmentTransactionId: target.id }, data: { amount: total, movementDate: transactionDate } });
+        return tx.investmentTransaction.update({ where: { id: target.id }, data: { transactionDate, quantity: grams, unitPrice, grossAmount: total, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total } });
+      });
+      return NextResponse.json(serialize(result));
+    }
+
     if (action === "transaction.delete") {
       const transactionId = String(body.transactionId || "");
       if (!transactionId) return NextResponse.json({ error: "transactionId is required." }, { status: 400 });
