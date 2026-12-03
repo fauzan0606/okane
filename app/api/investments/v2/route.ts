@@ -5,6 +5,25 @@ import { addDefaultFeeRules, createInvestmentProvider } from "@/modules/investme
 import { createInvestmentTransactionV3, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
 
 const D = Prisma.Decimal;
+const WALLET_BALANCE = "__OKANE_WALLET_BALANCE__";
+function affectsCurrentWalletBalance(transactionDate: Date, createdAt: Date, balanceAsOf: Date | null) {
+  if (!balanceAsOf) return true;
+  const transactionDay = Date.UTC(transactionDate.getUTCFullYear(), transactionDate.getUTCMonth(), transactionDate.getUTCDate());
+  const snapshotDay = Date.UTC(balanceAsOf.getUTCFullYear(), balanceAsOf.getUTCMonth(), balanceAsOf.getUTCDate());
+  if (transactionDay > snapshotDay) return true;
+  if (transactionDay < snapshotDay) return false;
+  return createdAt > balanceAsOf;
+}
+function walletBalanceWasApplied(note: string | null | undefined, fallback: boolean) {
+  if (!note) return fallback;
+  const match = note.match(/__OKANE_WALLET_BALANCE__(\{[^}]*\})/);
+  if (!match) return fallback;
+  try { return Boolean((JSON.parse(match[1]) as { applied?: boolean }).applied); } catch { return fallback; }
+}
+function withWalletBalanceMeta(note: string | null | undefined, applied: boolean) {
+  const cleanNote = (note || "").replace(/__OKANE_WALLET_BALANCE__\{[^}]*\}/g, "").trim();
+  return `${WALLET_BALANCE}${JSON.stringify({ applied })} ${cleanNote}`.trim();
+}
 export const maxDuration = 60;
 function serialize<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 function sellFeePctFromNote(note: string | null | undefined) {
@@ -316,11 +335,17 @@ export async function POST(request: Request) {
         const holding = target.holdingId ? await tx.investmentHolding.findUnique({ where: { id: target.holdingId } }) : null;
         if (holding && holding.quantity.lt(target.quantity)) throw new Error("Pembelian ini tidak dapat diedit karena gram emasnya sudah terpakai.");
         const cashDelta = total.minus(target.totalCashAmount);
+        let updatedNote = target.note;
         if (target.fundingWalletId) {
           const wallet = await tx.wallet.findUnique({ where: { id: target.fundingWalletId } });
           if (!wallet) throw new Error("Wallet pembayaran tidak ditemukan.");
-          if (cashDelta.gt(0) && wallet.currentBalance.lt(cashDelta)) throw new Error("Saldo wallet tidak cukup untuk menambah nilai pembelian.");
-          await tx.wallet.update({ where: { id: wallet.id }, data: { currentBalance: cashDelta.gt(0) ? { decrement: cashDelta } : { increment: cashDelta.neg() } } });
+          const previouslyApplied = walletBalanceWasApplied(target.note, !wallet.balanceAsOf || target.createdAt > wallet.balanceAsOf);
+          const now = new Date();
+          const shouldApply = affectsCurrentWalletBalance(transactionDate, now, wallet.balanceAsOf);
+          const walletAdjustment = (previouslyApplied ? target.totalCashAmount : new D(0)).minus(shouldApply ? total : new D(0));
+          if (walletAdjustment.lt(0) && wallet.currentBalance.lt(walletAdjustment.neg())) throw new Error("Saldo wallet tidak cukup untuk menambah nilai pembelian.");
+          if (!walletAdjustment.isZero()) await tx.wallet.update({ where: { id: wallet.id }, data: { currentBalance: walletAdjustment.gt(0) ? { increment: walletAdjustment } : { decrement: walletAdjustment.neg() } } });
+          updatedNote = withWalletBalanceMeta(target.note, shouldApply);
         } else if (target.fundingCashAccountId) {
           const cash = await tx.investmentCashAccount.findUnique({ where: { id: target.fundingCashAccountId } });
           if (!cash) throw new Error("Saldo kas investasi tidak ditemukan.");
@@ -329,7 +354,7 @@ export async function POST(request: Request) {
         }
         if (holding) await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: holding.quantity.minus(target.quantity).plus(grams), costBasis: holding.costBasis.minus(target.costBasisAmount).plus(total) } });
         await tx.investmentCashMovement.updateMany({ where: { investmentTransactionId: target.id }, data: { amount: total, movementDate: transactionDate } });
-        return tx.investmentTransaction.update({ where: { id: target.id }, data: { transactionDate, quantity: grams, unitPrice, grossAmount: total, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total } });
+        return tx.investmentTransaction.update({ where: { id: target.id }, data: { transactionDate, quantity: grams, unitPrice, grossAmount: total, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total, note: updatedNote } });
       });
       return NextResponse.json(serialize(result));
     }
@@ -388,7 +413,8 @@ export async function POST(request: Request) {
         } else if (target.fundingWalletId) {
           const wallet = await tx.wallet.findUnique({ where: { id: target.fundingWalletId } });
           if (!wallet) throw new Error("Funding wallet not found.");
-          await tx.wallet.update({ where: { id: wallet.id }, data: { currentBalance: { increment: target.totalCashAmount } } });
+          const wasApplied = walletBalanceWasApplied(target.note, !wallet.balanceAsOf || target.createdAt > wallet.balanceAsOf);
+          if (wasApplied) await tx.wallet.update({ where: { id: wallet.id }, data: { currentBalance: { increment: target.totalCashAmount } } });
         }
         if (holding) await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: holding.quantity.minus(target.quantity), costBasis: holding.costBasis.minus(target.costBasisAmount) } });
         await tx.investmentCashMovement.deleteMany({ where: { investmentTransactionId: target.id } });

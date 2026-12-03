@@ -6,6 +6,20 @@ const D = Prisma.Decimal;
 const LOT = "__OKANE_LOT__";
 const IMPORT = "__OKANE_IMPORT__";
 const money = (v: Prisma.Decimal) => v.toDecimalPlaces(2);
+const WALLET_BALANCE = "__OKANE_WALLET_BALANCE__";
+
+function affectsCurrentWalletBalance(transactionDate: Date, createdAt: Date, balanceAsOf: Date | null) {
+  if (!balanceAsOf) return true;
+  const transactionDay = Date.UTC(transactionDate.getUTCFullYear(), transactionDate.getUTCMonth(), transactionDate.getUTCDate());
+  const snapshotDay = Date.UTC(balanceAsOf.getUTCFullYear(), balanceAsOf.getUTCMonth(), balanceAsOf.getUTCDate());
+  if (transactionDay > snapshotDay) return true;
+  if (transactionDay < snapshotDay) return false;
+  return createdAt > balanceAsOf;
+}
+function withWalletBalanceMeta(note: string, applied: boolean) {
+  const cleanNote = note.replace(/__OKANE_WALLET_BALANCE__\{[^}]*\}/g, "").trim();
+  return `${WALLET_BALANCE}${JSON.stringify({ applied })} ${cleanNote}`.trim();
+}
 
 function positive(v: number, label: string) { if (!Number.isFinite(v) || v <= 0) throw new Error(`${label} must be greater than zero.`); return new D(v); }
 function nonNegative(v: number | undefined, label: string) { const n = v ?? 0; if (!Number.isFinite(n) || n < 0) throw new Error(`${label} cannot be negative.`); return new D(n); }
@@ -110,14 +124,17 @@ export async function createInvestmentTransactionV3(input: {
     const charges = money(fee.plus(tax).plus(other));
     const f = await funding(tx, account.id, input.fundingCashAccountId, input.fundingWalletId);
     const holding = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: account.id, assetId: asset.id } } });
+    const createdAt = new Date();
+    const affectsWallet = f.kind !== "WALLET" || affectsCurrentWalletBalance(input.transactionDate, createdAt, f.wallet.balanceAsOf);
 
     if (input.transactionType === "BUY") {
       const total = money(gross.plus(charges));
-      await debit(tx, f, total);
+      if (affectsWallet) await debit(tx, f, total);
       const h = holding ?? await tx.investmentHolding.create({ data: { accountId: account.id, assetId: asset.id } });
       const updated = await tx.investmentHolding.update({ where: { id: h.id }, data: { quantity: h.quantity.plus(quantity), costBasis: money(h.costBasis.plus(total)) } });
       const lotId = crypto.randomUUID();
-      const t = await tx.investmentTransaction.create({ data: { accountId: account.id, assetId: asset.id, holdingId: updated.id, transactionType: InvestmentTransactionType.BUY, transactionDate: input.transactionDate, quantity, unitPrice, grossAmount: gross, feeAmount: fee, taxAmount: tax, otherCharges: other, totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total, fundingCashAccountId: f.kind === "CASH" ? f.cash.id : null, fundingWalletId: f.kind === "WALLET" ? f.wallet.id : null, currencyId: account.currencyId, note: input.note || meta(LOT, { lotId, source: "MANUAL" }) } });
+      const note = withWalletBalanceMeta(input.note || meta(LOT, { lotId, source: "MANUAL" }), f.kind === "WALLET" && affectsWallet);
+      const t = await tx.investmentTransaction.create({ data: { accountId: account.id, assetId: asset.id, holdingId: updated.id, transactionType: InvestmentTransactionType.BUY, transactionDate: input.transactionDate, quantity, unitPrice, grossAmount: gross, feeAmount: fee, taxAmount: tax, otherCharges: other, totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total, fundingCashAccountId: f.kind === "CASH" ? f.cash.id : null, fundingWalletId: f.kind === "WALLET" ? f.wallet.id : null, currencyId: account.currencyId, note, createdAt } });
       if (f.kind === "CASH") await tx.investmentCashMovement.create({ data: { cashAccountId: f.cash.id, movementType: InvestmentCashMovementType.BUY_SETTLEMENT, amount: total, movementDate: input.transactionDate, investmentTransactionId: t.id } });
       return t;
     }
@@ -127,10 +144,11 @@ export async function createInvestmentTransactionV3(input: {
     const soldCost = money(allocations.reduce((sum, a) => sum.plus(a.cost), new D(0)));
     const net = money(gross.minus(charges));
     if (net.lt(0)) throw new Error("Charges cannot exceed gross sale proceeds.");
-    await credit(tx, f, net);
+    if (affectsWallet) await credit(tx, f, net);
     const updated = await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: holding.quantity.minus(quantity), costBasis: money(holding.costBasis.minus(soldCost)) } });
     const realized = money(net.minus(soldCost));
-    const t = await tx.investmentTransaction.create({ data: { accountId: account.id, assetId: asset.id, holdingId: updated.id, transactionType: InvestmentTransactionType.SELL, transactionDate: input.transactionDate, quantity, unitPrice, grossAmount: gross, feeAmount: fee, taxAmount: tax, otherCharges: other, totalCashAmount: gross, netCashAmount: net, costBasisAmount: soldCost, realizedGainLoss: realized, fundingCashAccountId: f.kind === "CASH" ? f.cash.id : null, fundingWalletId: f.kind === "WALLET" ? f.wallet.id : null, currencyId: account.currencyId, note: input.note || meta(LOT, { lotId: crypto.randomUUID(), source: "MANUAL", allocations: allocations.map((a) => ({ lotId: a.lotId, quantity: a.quantity.toString() })) }) } });
+    const note = withWalletBalanceMeta(input.note || meta(LOT, { lotId: crypto.randomUUID(), source: "MANUAL", allocations: allocations.map((a) => ({ lotId: a.lotId, quantity: a.quantity.toString() })) }), f.kind === "WALLET" && affectsWallet);
+    const t = await tx.investmentTransaction.create({ data: { accountId: account.id, assetId: asset.id, holdingId: updated.id, transactionType: InvestmentTransactionType.SELL, transactionDate: input.transactionDate, quantity, unitPrice, grossAmount: gross, feeAmount: fee, taxAmount: tax, otherCharges: other, totalCashAmount: gross, netCashAmount: net, costBasisAmount: soldCost, realizedGainLoss: realized, fundingCashAccountId: f.kind === "CASH" ? f.cash.id : null, fundingWalletId: f.kind === "WALLET" ? f.wallet.id : null, currencyId: account.currencyId, note, createdAt } });
     if (f.kind === "CASH") await tx.investmentCashMovement.create({ data: { cashAccountId: f.cash.id, movementType: InvestmentCashMovementType.SELL_SETTLEMENT, amount: net, movementDate: input.transactionDate, investmentTransactionId: t.id } });
     return t;
   });
