@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { InvestmentAccountType, InvestmentAssetType, InvestmentTransactionType, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { addDefaultFeeRules, createInvestmentProvider } from "@/modules/investment/service";
-import { createGoldBalanceFee, createInvestmentTransactionV3, deleteGoldBalanceFee, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
+import { createGoldBalanceFee, createInvestmentOpeningPosition, createInvestmentTransactionV3, deleteGoldBalanceFee, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
 
 const D = Prisma.Decimal;
 const WALLET_BALANCE = "__OKANE_WALLET_BALANCE__";
@@ -109,6 +109,27 @@ export async function POST(request: Request) {
 
     const body = await request.json();
     const action = String(body.action || "");
+
+    if (action === "portfolio.snapshot.create") {
+      const accountId = String(body.accountId || "");
+      const assetType = String(body.assetType || "").toUpperCase() as InvestmentAssetType;
+      const allowedTypes: InvestmentAssetType[] = [InvestmentAssetType.STOCK, InvestmentAssetType.ETF, InvestmentAssetType.MUTUAL_FUND, InvestmentAssetType.BOND, InvestmentAssetType.GOLD, InvestmentAssetType.OTHER];
+      const openingDate = new Date(String(body.openingDate || ""));
+      const priceAsOf = body.priceAsOf ? new Date(String(body.priceAsOf)) : undefined;
+      if (!accountId || !allowedTypes.includes(assetType) || Number.isNaN(openingDate.getTime())) return NextResponse.json({ error: "Account, asset type, and a valid opening date are required." }, { status: 400 });
+      return NextResponse.json(serialize(await createInvestmentOpeningPosition({
+        accountId,
+        name: String(body.name || ""),
+        symbol: String(body.symbol || ""),
+        assetType,
+        unitName: String(body.unitName || ""),
+        quantity: Number(body.quantity),
+        averageBuyPrice: Number(body.averageBuyPrice),
+        currentPrice: Number(body.currentPrice),
+        openingDate,
+        priceAsOf,
+      })));
+    }
 
     if (action === "investment.reset") {
       const confirmation = String(body.confirmation || "");

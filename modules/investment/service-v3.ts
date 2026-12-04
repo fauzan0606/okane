@@ -649,6 +649,47 @@ export async function importInvestmentPortfolioSnapshot(input: { accountId: stri
   return { imported, skipped, warnings };
 }
 
+export async function createInvestmentOpeningPosition(input: {
+  accountId: string; name: string; symbol?: string; assetType: InvestmentAssetType; unitName?: string;
+  quantity: number; averageBuyPrice: number; currentPrice: number; openingDate: Date; priceAsOf?: Date;
+}) {
+  const quantity = positive(input.quantity, "Quantity");
+  const averageBuyPrice = positive(input.averageBuyPrice, "Average buy price");
+  const currentPrice = positive(input.currentPrice, "Current price");
+  if (Number.isNaN(input.openingDate.getTime())) throw new Error("Select a valid opening date.");
+  return prisma.$transaction(async (tx) => {
+    const account = await tx.investmentAccount.findUnique({ where: { id: input.accountId }, include: { currency: true } });
+    if (!account || !account.isActive) throw new Error("Active investment account not found.");
+    const name = input.name.trim();
+    const symbol = input.symbol?.trim().toUpperCase() || null;
+    if (!name) throw new Error("Product name is required.");
+    const countryCode = input.assetType === InvestmentAssetType.STOCK || input.assetType === InvestmentAssetType.ETF
+      ? (account.currency.code === "USD" ? "US" : "ID") : null;
+    let asset = await tx.investmentAsset.findFirst({
+      where: { ...(symbol ? { symbol } : { name }), assetType: input.assetType, currencyId: account.currencyId, countryCode, isActive: true },
+    });
+    if (!asset) asset = await tx.investmentAsset.create({ data: {
+      name, symbol, assetType: input.assetType, countryCode, currencyId: account.currencyId,
+      unitName: input.unitName?.trim() || (input.assetType === InvestmentAssetType.GOLD ? "gram" : input.assetType === InvestmentAssetType.MUTUAL_FUND ? "unit" : "share"),
+    } });
+    const existing = await tx.investmentHolding.findUnique({ where: { accountId_assetId: { accountId: account.id, assetId: asset.id } } });
+    if (existing && !existing.quantity.isZero()) throw new Error(`${name} already has a position in this account. Add an ordinary BUY transaction to increase it.`);
+    const costBasis = money(quantity.mul(averageBuyPrice));
+    const priceAsOf = input.priceAsOf && !Number.isNaN(input.priceAsOf.getTime()) ? input.priceAsOf : input.openingDate;
+    const holding = existing
+      ? await tx.investmentHolding.update({ where: { id: existing.id }, data: { quantity, costBasis, currentPrice, priceAsOf } })
+      : await tx.investmentHolding.create({ data: { accountId: account.id, assetId: asset.id, quantity, costBasis, currentPrice, priceAsOf } });
+    const lotId = crypto.randomUUID();
+    const totalCost = money(quantity.mul(averageBuyPrice));
+    return tx.investmentTransaction.create({ data: {
+      accountId: account.id, assetId: asset.id, holdingId: holding.id, transactionType: InvestmentTransactionType.BUY,
+      transactionDate: input.openingDate, quantity, unitPrice: averageBuyPrice, grossAmount: totalCost, feeAmount: 0,
+      taxAmount: 0, otherCharges: 0, totalCashAmount: totalCost, netCashAmount: totalCost.neg(), costBasisAmount: totalCost,
+      currencyId: account.currencyId, note: meta(LOT, { lotId, source: "OPENING_BALANCE" }), status: "OPENING_BALANCE",
+    } });
+  });
+}
+
 export async function importInvestmentWorkbook(input: { accountId: string; buffer: Buffer; fileName: string }) {
   const xlsx = await (Function("return import('xlsx')")() as Promise<any>);
   const workbook = xlsx.read(input.buffer, { type: "buffer", cellDates: false });
