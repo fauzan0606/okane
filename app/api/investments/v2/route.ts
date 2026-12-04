@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { InvestmentAccountType, InvestmentAssetType, InvestmentTransactionType, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { addDefaultFeeRules, createInvestmentProvider } from "@/modules/investment/service";
-import { createInvestmentTransactionV3, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
+import { createGoldBalanceFee, createInvestmentTransactionV3, deleteGoldBalanceFee, getInvestmentAccountLedger, importBibitTransactionPdf, importInvestmentDividendWorkbook, importInvestmentPortfolioSnapshot, importInvestmentWorkbook, refreshInvestmentStockPrices, setInvestmentCashBalance } from "@/modules/investment/service-v3";
 
 const D = Prisma.Decimal;
 const WALLET_BALANCE = "__OKANE_WALLET_BALANCE__";
@@ -269,10 +269,12 @@ export async function POST(request: Request) {
       const defaultWithdrawalDate = `${periodKey}${period === "YEARLY" ? "-01-01" : "-01"}`;
       const withdrawalDate = String(body.withdrawalDate || defaultWithdrawalDate);
       const amount = Number(body.amount || 0);
+      const paymentMethod = body.paymentMethod === "GOLD_BALANCE" ? "GOLD_BALANCE" : "WALLET";
+      const goldQuantity = Number(body.goldQuantity || 0);
       const fundingWalletId = String(body.fundingWalletId || "");
       const fundingCashAccountId = String(body.fundingCashAccountId || "");
       const validPeriodKey = period === "YEARLY" ? /^\d{4}$/.test(periodKey) : /^\d{4}-\d{2}$/.test(periodKey);
-      if (!validPeriodKey || !Number.isFinite(amount) || amount <= 0 || (!fundingWalletId && !fundingCashAccountId)) return NextResponse.json({ error: "Account, valid fee period, positive fee amount, and payment source are required." }, { status: 400 });
+      if (!validPeriodKey || !Number.isFinite(amount) || amount <= 0 || (paymentMethod === "WALLET" && !fundingWalletId && !fundingCashAccountId) || (paymentMethod === "GOLD_BALANCE" && (!Number.isFinite(goldQuantity) || goldQuantity <= 0))) return NextResponse.json({ error: "Account, valid fee period, positive fee amount, and payment details are required." }, { status: 400 });
       if (period === "MONTHLY") {
         const monthNumber = Number(periodKey.slice(5, 7));
         if (monthNumber < 1 || monthNumber > 12) return NextResponse.json({ error: "Select a valid fee month." }, { status: 400 });
@@ -288,6 +290,10 @@ export async function POST(request: Request) {
       if (!goldHolding) return NextResponse.json({ error: "This account does not have a gold holding yet." }, { status: 400 });
       const duplicate = await prisma.investmentTransaction.findFirst({ where: { accountId, transactionType: InvestmentTransactionType.FEE, OR: [{ note: { contains: marker } }, ...(legacyMarker ? [{ note: { contains: legacyMarker } }] : [])] }, select: { id: true } });
       if (duplicate) return NextResponse.json({ error: `Gold fee for ${periodKey} has already been recorded.` }, { status: 409 });
+      if (paymentMethod === "GOLD_BALANCE") {
+        const result = await createGoldBalanceFee({ accountId, transactionDate: date, amount, quantity: goldQuantity, note: `${marker} ${period === "YEARLY" ? "Yearly" : "Monthly"} gold account fee deducted from gold balance __OKANE_GOLD_BALANCE_FEE__` });
+        return NextResponse.json(serialize(result));
+      }
       const result = await prisma.$transaction(async (tx) => {
         let wallet = null;
         let cash = null;
@@ -357,6 +363,12 @@ export async function POST(request: Request) {
         return tx.investmentTransaction.update({ where: { id: target.id }, data: { transactionDate, quantity: grams, unitPrice, grossAmount: total, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: total, netCashAmount: total.neg(), costBasisAmount: total, note: updatedNote } });
       });
       return NextResponse.json(serialize(result));
+    }
+
+    if (action === "gold.balanceFee.delete") {
+      const transactionId = String(body.transactionId || "");
+      if (!transactionId) return NextResponse.json({ error: "transactionId is required." }, { status: 400 });
+      return NextResponse.json(serialize(await deleteGoldBalanceFee(transactionId)));
     }
 
     if (action === "transaction.delete") {

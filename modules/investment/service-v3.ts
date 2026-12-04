@@ -76,7 +76,7 @@ async function credit(tx: Prisma.TransactionClient, f: Funding, amount: Prisma.D
 
 async function openLots(tx: Prisma.TransactionClient, accountId: string, assetId: string) {
   const buys = await tx.investmentTransaction.findMany({ where: { accountId, assetId, transactionType: InvestmentTransactionType.BUY }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
-  const sells = await tx.investmentTransaction.findMany({ where: { accountId, assetId, transactionType: InvestmentTransactionType.SELL }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
+  const sells = await tx.investmentTransaction.findMany({ where: { accountId, assetId, OR: [{ transactionType: InvestmentTransactionType.SELL }, { transactionType: InvestmentTransactionType.FEE, note: { contains: "__OKANE_GOLD_BALANCE_FEE__" } }] }, orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }] });
   const lots = buys.map((b) => { const m = readMeta<LotMeta>(b.note, LOT); return { id: m?.lotId ?? b.id, transactionId: b.id, date: b.transactionDate, quantity: b.quantity, unitPrice: b.unitPrice, cost: b.costBasisAmount, remaining: b.quantity }; });
   for (const s of sells) {
     const m = readMeta<LotMeta>(s.note, LOT);
@@ -154,12 +154,43 @@ export async function createInvestmentTransactionV3(input: {
   });
 }
 
+export async function createGoldBalanceFee(input: { accountId: string; transactionDate: Date; amount: number; quantity: number; note: string }) {
+  const amount = positive(input.amount, "Fee amount");
+  const quantity = positive(input.quantity, "Gold quantity");
+  return prisma.$transaction(async (tx) => {
+    const account = await tx.investmentAccount.findUnique({ where: { id: input.accountId }, include: { holdings: { include: { asset: true } } } });
+    if (!account || !account.isActive) throw new Error("Active investment account not found.");
+    const holding = account.holdings.find((item) => item.asset.assetType === "GOLD" && item.asset.currencyId === account.currencyId);
+    if (!holding || holding.quantity.lt(quantity)) throw new Error("Gold deduction exceeds the current gold balance.");
+    const allocations = await allocate(tx, account.id, holding.assetId, quantity);
+    const cost = money(allocations.reduce((sum, item) => sum.plus(item.cost), new D(0)));
+    const unitPrice = amount.div(quantity);
+    const updated = await tx.investmentHolding.update({ where: { id: holding.id }, data: { quantity: holding.quantity.minus(quantity), costBasis: money(holding.costBasis.minus(cost)) } });
+    return tx.investmentTransaction.create({ data: {
+      accountId: account.id, assetId: holding.assetId, holdingId: updated.id, transactionType: InvestmentTransactionType.FEE,
+      transactionDate: input.transactionDate, quantity, unitPrice, grossAmount: amount, feeAmount: amount, taxAmount: new D(0), otherCharges: new D(0),
+      totalCashAmount: new D(0), netCashAmount: new D(0), costBasisAmount: cost, currencyId: account.currencyId,
+      note: `${input.note} __OKANE_LOT__${JSON.stringify({ allocations: allocations.map((item) => ({ lotId: item.lotId, quantity: item.quantity.toString() })) })}`,
+    } });
+  });
+}
+
+export async function deleteGoldBalanceFee(transactionId: string) {
+  return prisma.$transaction(async (tx) => {
+    const transaction = await tx.investmentTransaction.findUnique({ where: { id: transactionId } });
+    if (!transaction || transaction.transactionType !== InvestmentTransactionType.FEE || !transaction.note?.includes("__OKANE_GOLD_BALANCE_FEE__")) throw new Error("Gold-balance fee transaction not found.");
+    if (transaction.holdingId) await tx.investmentHolding.update({ where: { id: transaction.holdingId }, data: { quantity: { increment: transaction.quantity }, costBasis: { increment: transaction.costBasisAmount } } });
+    await tx.investmentTransaction.delete({ where: { id: transaction.id } });
+    return { id: transaction.id };
+  });
+}
+
 export async function getInvestmentAccountLedger(accountId: string) {
   const account = await prisma.investmentAccount.findUnique({ where: { id: accountId }, include: { provider: true, currency: true, cashAccount: true } });
   if (!account) throw new Error("Investment account not found.");
   const [transactions, dividends, fees] = await Promise.all([
     prisma.investmentTransaction.findMany({
-      where: { accountId, transactionType: { in: [InvestmentTransactionType.BUY, InvestmentTransactionType.SELL] } },
+      where: { accountId, OR: [{ transactionType: { in: [InvestmentTransactionType.BUY, InvestmentTransactionType.SELL] } }, { transactionType: InvestmentTransactionType.FEE, note: { contains: "__OKANE_GOLD_BALANCE_FEE__" } }] },
       include: { asset: { include: { currency: true } } },
       orderBy: [{ transactionDate: "desc" }, { createdAt: "desc" }],
     }),
@@ -170,21 +201,24 @@ export async function getInvestmentAccountLedger(accountId: string) {
     }),
     prisma.investmentTransaction.findMany({
       where: { accountId, transactionType: InvestmentTransactionType.FEE },
-      select: { id: true, transactionDate: true, feeAmount: true, note: true, asset: { include: { currency: true } } },
+      select: { id: true, transactionDate: true, quantity: true, feeAmount: true, note: true, asset: { include: { currency: true } } },
       orderBy: [{ transactionDate: "desc" }, { createdAt: "desc" }],
     }),
   ]);
   const buys = transactions.filter((t) => t.transactionType === InvestmentTransactionType.BUY);
   const sells = transactions.filter((t) => t.transactionType === InvestmentTransactionType.SELL);
+  const balanceFees = transactions.filter((t) => t.transactionType === InvestmentTransactionType.FEE);
   const saleMap = new Map<string, Array<{ id: string; date: Date; quantity: Prisma.Decimal; price: Prisma.Decimal; proceeds: Prisma.Decimal; realized: Prisma.Decimal }>>();
   for (const s of sells) { const m = readMeta<LotMeta>(s.note, LOT); for (const a of m?.allocations ?? []) { const q = new D(a.quantity); const ratio = s.quantity.isZero() ? new D(0) : q.div(s.quantity); const list = saleMap.get(a.lotId) ?? []; list.push({ id: s.id, date: s.transactionDate, quantity: q, price: s.unitPrice, proceeds: money(s.netCashAmount.mul(ratio)), realized: money((s.realizedGainLoss ?? new D(0)).mul(ratio)) }); saleMap.set(a.lotId, list); } }
+  const feeQuantityMap = new Map<string, Prisma.Decimal>();
+  for (const fee of balanceFees) { const m = readMeta<LotMeta>(fee.note, LOT); for (const a of m?.allocations ?? []) feeQuantityMap.set(a.lotId, (feeQuantityMap.get(a.lotId) ?? new D(0)).plus(a.quantity)); }
   const holdings = await prisma.investmentHolding.findMany({ where: { accountId } });
   const priceMap = new Map(holdings.map((h) => [h.assetId, { price: h.currentPrice, asOf: h.priceAsOf }]));
   const rows = buys.map((b) => {
     const m = readMeta<LotMeta>(b.note, LOT); const lotId = m?.lotId ?? b.id; const sales = saleMap.get(lotId) ?? [];
-    const sold = sales.reduce((s, x) => s.plus(x.quantity), new D(0)); const remaining = b.quantity.minus(sold); const p = priceMap.get(b.assetId); const currentValue = p?.price ? remaining.mul(p.price) : new D(0); const remainingCost = b.quantity.isZero() ? new D(0) : b.costBasisAmount.mul(remaining).div(b.quantity);
+    const sold = sales.reduce((s, x) => s.plus(x.quantity), new D(0)); const feeDeducted = feeQuantityMap.get(lotId) ?? new D(0); const remaining = b.quantity.minus(sold).minus(feeDeducted); const p = priceMap.get(b.assetId); const currentValue = p?.price ? remaining.mul(p.price) : new D(0); const remainingCost = b.quantity.isZero() ? new D(0) : b.costBasisAmount.mul(remaining).div(b.quantity);
     const minSell = b.quantity.isZero() ? new D(0) : b.costBasisAmount.div(b.quantity).div(new D(99.71).div(100));
-    return { id: b.id, lotId, transactionDate: b.transactionDate, asset: b.asset, quantity: b.quantity, soldQuantity: sold, remainingQuantity: remaining, unitPrice: b.unitPrice, totalCost: b.costBasisAmount, minimumSellPrice: money(minSell), currentPrice: p?.price ?? null, priceAsOf: p?.asOf ?? null, currentValue: money(currentValue), unrealizedGainLoss: money(currentValue.minus(remainingCost)), sales };
+    return { id: b.id, lotId, transactionDate: b.transactionDate, asset: b.asset, quantity: b.quantity, soldQuantity: sold.plus(feeDeducted), remainingQuantity: remaining, unitPrice: b.unitPrice, totalCost: b.costBasisAmount, minimumSellPrice: money(minSell), currentPrice: p?.price ?? null, priceAsOf: p?.asOf ?? null, currentValue: money(currentValue), unrealizedGainLoss: money(currentValue.minus(remainingCost)), sales };
   });
   return { account, rows, dividends: dividends.map(({ note, ...dividend }) => ({ ...dividend, description: readMeta<{ kind?: string }>(note, "__OKANE_BIBIT_PDF__:")?.kind === "CASHBACK" ? "Cashback" : "Dividend" })), fees, summary: { openLots: rows.filter((r) => r.remainingQuantity.gt(0)).length, openQuantity: rows.reduce((s, r) => s.plus(r.remainingQuantity), new D(0)), realizedGainLoss: sells.reduce((s, t) => s.plus(t.realizedGainLoss ?? 0), new D(0)) } };
 }
