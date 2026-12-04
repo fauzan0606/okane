@@ -356,7 +356,7 @@ export async function refreshInvestmentStockPrices(input?: { accountId?: string;
 }
 
 const BIBIT_PDF = "__OKANE_BIBIT_PDF__:";
-type BibitPdfRow = { date: Date; name: string; type: "BUY" | "SELL" | "UNIT_DIVIDEND" | "CASHBACK"; quantity: Prisma.Decimal; nav: Prisma.Decimal; value: Prisma.Decimal; sourceKey: string; rowNumber: number };
+type BibitPdfRow = { date: Date; name: string; type: "BUY" | "SELL" | "SWITCH_IN" | "SWITCH_OUT" | "UNIT_DIVIDEND" | "CASHBACK"; quantity: Prisma.Decimal; nav: Prisma.Decimal; value: Prisma.Decimal; sourceKey: string; rowNumber: number };
 type BibitPdfMeta = { source?: string; sourceKey?: string; lotId?: string; kind?: string; allocations?: Array<{ lotId: string; quantity: string }> };
 
 async function parseBibitTransactionPdf(buffer: Buffer) {
@@ -425,15 +425,16 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
             continue;
           }
           output.push({ date: previous.date, name: "Cashback", type: "CASHBACK", quantity: new D(0), nav: new D(0), value: new D(amount), sourceKey: "", rowNumber });
-        } else if (type === "buy" || type === "sell" || type === "unit dividend") {
+        } else if (["buy", "sell", "unit dividend", "switch in", "switch out"].includes(type)) {
           const quantity = numberValue(previous.unit);
           const nav = numberValue(previous.nav);
-          const value = numberValue(type === "sell" ? previous.sell : previous.buy);
+          const isSell = type === "sell" || type === "switch out";
+          const value = numberValue(isSell ? previous.sell : previous.buy);
           if (!previous.name || quantity === null || quantity <= 0 || nav === null || nav <= 0 || value === null || value <= 0) {
             warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: transaksi tidak lengkap dan dilewati.`);
             continue;
           }
-          const transactionType = type === "buy" ? "BUY" : type === "sell" ? "SELL" : "UNIT_DIVIDEND";
+          const transactionType: BibitPdfRow["type"] = type === "buy" ? "BUY" : type === "sell" ? "SELL" : type === "switch in" ? "SWITCH_IN" : type === "switch out" ? "SWITCH_OUT" : "UNIT_DIVIDEND";
           output.push({ date: previous.date, name: previous.name, type: transactionType, quantity: new D(quantity), nav: new D(nav), value: new D(value), sourceKey: "", rowNumber });
         } else if (previous.type && !/^(txn\.? date|type)$/i.test(previous.type)) warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: jenis transaksi “${previous.type}” belum didukung.`);
       } else if (previous && columns.name.length) {
@@ -549,7 +550,7 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
       }
       const assetEntry = assetsByName.get(normalizeFundName(row.name))!;
       const holding = holdingFor(assetEntry.id);
-      if (row.type === "BUY" || row.type === "UNIT_DIVIDEND") {
+      if (row.type === "BUY" || row.type === "SWITCH_IN" || row.type === "UNIT_DIVIDEND") {
         const cost = money(row.value);
         holding.quantity = holding.quantity.plus(row.quantity);
         holding.costBasis = money(holding.costBasis.plus(cost));
