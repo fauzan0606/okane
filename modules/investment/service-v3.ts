@@ -257,6 +257,9 @@ const MUTUAL_FUND_SOURCE_IDS_BY_NAME: Record<string, string> = {
   [normalizeFundName("BNI-AM Dana Likuid Kelas A")]: "RD323",
   [normalizeFundName("Sucorinvest Equity Fund Kelas A")]: "RD1653",
   [normalizeFundName("BNI-AM Dana Pendapatan Tetap Makara Investasi")]: "RD1409",
+  [normalizeFundName("Manulife Dana Kas II Kelas A")]: "RD983",
+  [normalizeFundName("BRI Seruni Pasar Uang II Kelas A")]: "RD618",
+  [normalizeFundName("Sucorinvest Bond Fund")]: "RD1436",
 };
 
 async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Date) {
