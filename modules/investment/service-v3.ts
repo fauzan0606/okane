@@ -160,7 +160,12 @@ export async function createGoldBalanceFee(input: { accountId: string; transacti
   return prisma.$transaction(async (tx) => {
     const account = await tx.investmentAccount.findUnique({ where: { id: input.accountId }, include: { holdings: { include: { asset: true } } } });
     if (!account || !account.isActive) throw new Error("Active investment account not found.");
-    const holding = account.holdings.find((item) => item.asset.assetType === "GOLD" && item.asset.currencyId === account.currencyId);
+    // Prefer the largest active gold position. Accounts may retain zeroed
+    // holdings for older assets, and the first relation is not guaranteed to
+    // be the position that currently carries the account's gold balance.
+    const holding = account.holdings
+      .filter((item) => item.asset.assetType === "GOLD" && item.asset.currencyId === account.currencyId && item.quantity.gt(0))
+      .sort((a, b) => b.quantity.comparedTo(a.quantity))[0];
     if (!holding || holding.quantity.lt(quantity)) throw new Error("Gold deduction exceeds the current gold balance.");
     const allocations = await allocate(tx, account.id, holding.assetId, quantity);
     const cost = money(allocations.reduce((sum, item) => sum.plus(item.cost), new D(0)));
