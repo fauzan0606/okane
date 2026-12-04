@@ -253,6 +253,11 @@ async function quote(symbol: string, countryCode?: string | null) {
 
 type MutualFundNav = { id: string; name: string; other_names?: string[]; active?: boolean; nav?: number | null; nav_date?: string | null; currency?: string | null };
 const normalizeFundName = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const MUTUAL_FUND_SOURCE_IDS_BY_NAME: Record<string, string> = {
+  [normalizeFundName("BNI-AM Dana Likuid Kelas A")]: "RD323",
+  [normalizeFundName("Sucorinvest Equity Fund Kelas A")]: "RD1653",
+  [normalizeFundName("BNI-AM Dana Pendapatan Tetap Makara Investasi")]: "RD1409",
+};
 
 async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Date) {
   const holdings = await prisma.investmentHolding.findMany({ where: { quantity: { gt: 0 }, ...(accountId ? { accountId } : {}), asset: { assetType: "MUTUAL_FUND", isActive: true } }, include: { asset: { include: { currency: true } } } });
@@ -275,9 +280,11 @@ async function refreshMutualFundPrices(accountId: string | undefined, cutoff: Da
   for (const holding of staleHoldings) {
     const symbol = holding.asset.symbol?.trim().toUpperCase();
     const exactId = symbol ? fundsById.get(symbol) : undefined;
+    const knownSourceId = MUTUAL_FUND_SOURCE_IDS_BY_NAME[normalizeFundName(holding.asset.name)];
+    const knownFund = knownSourceId ? fundsById.get(knownSourceId) : undefined;
     const namedMatches = fundsByName.get(normalizeFundName(holding.asset.name)) ?? [];
     const uniqueMatches = [...new Map(namedMatches.map((fund) => [fund.id, fund])).values()];
-    const fund = exactId ?? (uniqueMatches.length === 1 ? uniqueMatches[0] : undefined);
+    const fund = exactId ?? knownFund ?? (uniqueMatches.length === 1 ? uniqueMatches[0] : undefined);
     const label = holding.asset.symbol || holding.asset.name;
     if (!fund) { unmatched.push(label); continue; }
     if (fund.active === false || !Number.isFinite(Number(fund.nav)) || Number(fund.nav) <= 0 || !fund.nav_date) { errors.push({ symbol: label, error: "No recent NAV is available from the data source." }); continue; }
