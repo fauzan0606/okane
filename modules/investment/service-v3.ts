@@ -436,7 +436,12 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
           const quantity = numberValue(previous.unit);
           const nav = numberValue(previous.nav);
           const isSell = type === "sell" || type === "switch out";
-          const value = numberValue(isSell ? previous.sell : previous.buy);
+          // Older Bibit PDFs can shift a right-aligned amount across the Buy/Sell
+          // column boundary. Use the opposite value column when the expected one is empty.
+          const valueCandidates = [isSell ? previous.sell : previous.buy, isSell ? previous.buy : previous.sell]
+            .map(numberValue)
+            .filter((candidate): candidate is number => candidate !== null && candidate > 0);
+          const value = valueCandidates[0] ?? null;
           if (!previous.name || quantity === null || quantity <= 0 || nav === null || nav <= 0 || value === null || value <= 0) {
             warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: transaksi tidak lengkap dan dilewati.`);
             continue;
