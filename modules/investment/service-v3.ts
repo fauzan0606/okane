@@ -399,7 +399,7 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
       const text = item.str.trim();
       if (/transaction history/i.test(text) || /pt bibit tumbuh bersama/i.test(text)) hasBibitHeader = true;
       if (/mutual fund\s*[-–]\s*idr/i.test(text)) hasMutualFundHeader = true;
-      const x = item.transform[4];
+      const x = item.transform[4] + (item.width ?? 0) / 2;
       const y = Math.round(item.transform[5] * 2) / 2;
       const row = byY.get(y) ?? [];
       row.push({ x, text });
