@@ -434,7 +434,19 @@ async function parseBibitTransactionPdf(buffer: Buffer) {
             warnings.push(`Halaman ${pageIndex}, baris ${rowNumber}: nilai cashback tidak ditemukan dan dilewati.`);
             continue;
           }
-          output.push({ date: previous.date, name: "Cashback", type: "CASHBACK", quantity: new D(0), nav: new D(0), value: new D(amount), sourceKey: "", rowNumber });
+          const quantity = numberValue(previous.unit);
+          const nav = numberValue(previous.nav);
+          const hasFundUnits = Boolean(previous.name && quantity != null && quantity > 0 && nav != null && nav > 0);
+          output.push({
+            date: previous.date,
+            name: hasFundUnits ? previous.name : "Cashback",
+            type: "CASHBACK",
+            quantity: new D(hasFundUnits ? quantity! : 0),
+            nav: new D(hasFundUnits ? nav! : 0),
+            value: new D(amount),
+            sourceKey: "",
+            rowNumber,
+          });
         } else if (["buy", "sell", "unit dividend", "switch in", "switch out"].includes(type)) {
           const quantity = numberValue(previous.unit);
           const nav = numberValue(previous.nav);
@@ -481,10 +493,44 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
   const existingBibitOnly = existingTransactions.every((transaction) => transaction.status === "IMPORTED" && (readMeta<BibitPdfMeta>(transaction.note, LOT)?.source === "BIBIT_PDF" || readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.source === "BIBIT_PDF"));
   if ((existingTransactions.length && !existingBibitOnly) || (!existingTransactions.length && account.holdings.length)) throw new Error("Akun ini sudah berisi posisi atau transaksi. Impor PDF Bibit ke akun reksa dana Bibit yang masih kosong agar saldo tidak tercatat ganda.");
   const importedKeys = new Set(existingTransactions.flatMap((transaction) => [readMeta<BibitPdfMeta>(transaction.note, LOT)?.sourceKey, readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF)?.sourceKey].filter((key): key is string => Boolean(key))));
+  const existingCashbackIncomeCounts = new Map<string, number>();
+  const existingCashbackIncomeSourceKeys = new Set<string>();
+  const existingCashbackLotKeys = new Set<string>();
+  const cashbackIncomeKey = (date: Date, amount: Prisma.Decimal) => `${date.toISOString().slice(0, 10)}|${money(amount).toString()}`;
+  for (const transaction of existingTransactions) {
+    if (transaction.transactionType === InvestmentTransactionType.DIVIDEND) {
+      const cashback = readMeta<BibitPdfMeta>(transaction.note, BIBIT_PDF);
+      if (cashback?.kind === "CASHBACK") {
+        if (cashback.sourceKey) existingCashbackIncomeSourceKeys.add(cashback.sourceKey);
+        const key = cashbackIncomeKey(transaction.transactionDate, transaction.netCashAmount);
+        existingCashbackIncomeCounts.set(key, (existingCashbackIncomeCounts.get(key) ?? 0) + 1);
+      }
+    }
+    if (transaction.transactionType === InvestmentTransactionType.BUY) {
+      const lot = readMeta<BibitPdfMeta>(transaction.note, LOT);
+      if (lot?.source === "BIBIT_PDF" && lot.sourceKey) existingCashbackLotKeys.add(lot.sourceKey);
+    }
+  }
+  const cashbackIncomeAlreadyImportedKeys = new Set<string>();
+  const remainingCashbackIncomeCounts = new Map(existingCashbackIncomeCounts);
+  for (const row of parsed.rows) {
+    if (row.type !== "CASHBACK") continue;
+    const key = cashbackIncomeKey(row.date, row.value);
+    const count = remainingCashbackIncomeCounts.get(key) ?? 0;
+    if (existingCashbackIncomeSourceKeys.has(row.sourceKey) || count > 0) {
+      cashbackIncomeAlreadyImportedKeys.add(row.sourceKey);
+      if (count > 0) remainingCashbackIncomeCounts.set(key, count - 1);
+    }
+  }
   let skipped = 0;
   const warnings = [...parsed.warnings];
   const pendingRows = parsed.rows.filter((row) => {
-    if (importedKeys.has(row.sourceKey)) { skipped += 1; return false; }
+    if (importedKeys.has(row.sourceKey)) {
+      const missingCashbackUnits = row.type === "CASHBACK" && row.quantity.gt(0) && !existingCashbackLotKeys.has(row.sourceKey);
+      if (missingCashbackUnits) return true;
+      skipped += 1;
+      return false;
+    }
     return true;
   });
 
@@ -493,9 +539,16 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
   type AssetSpec = { name: string; assetType: InvestmentAssetType };
   const assetSpecs = new Map<string, AssetSpec>();
   for (const row of pendingRows) {
-    const spec = row.type === "CASHBACK"
-      ? { name: "Cashback", assetType: InvestmentAssetType.OTHER }
-      : { name: row.name, assetType: InvestmentAssetType.MUTUAL_FUND };
+    if (row.type === "CASHBACK") {
+      const incomeSpec = { name: "Cashback", assetType: InvestmentAssetType.OTHER };
+      assetSpecs.set(`${incomeSpec.assetType}:${normalizeFundName(incomeSpec.name)}`, incomeSpec);
+      if (row.quantity.gt(0) && row.name !== "Cashback") {
+        const fundSpec = { name: row.name, assetType: InvestmentAssetType.MUTUAL_FUND };
+        assetSpecs.set(`${fundSpec.assetType}:${normalizeFundName(fundSpec.name)}`, fundSpec);
+      }
+      continue;
+    }
+    const spec = { name: row.name, assetType: InvestmentAssetType.MUTUAL_FUND };
     assetSpecs.set(`${spec.assetType}:${normalizeFundName(spec.name)}`, spec);
   }
   const assetIdByKey = new Map<string, string>();
@@ -537,11 +590,11 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
     }
   }
   for (const row of pendingRows) {
-    if (row.type === "CASHBACK") continue;
+    if (row.type === "CASHBACK" && !row.quantity.gt(0)) continue;
     const key = normalizeFundName(row.name);
     if (!assetsByName.has(key)) assetsByName.set(key, { id: assetIdByKey.get(`${InvestmentAssetType.MUTUAL_FUND}:${key}`)!, name: row.name, lots: [] });
   }
-  const fundAssetIds = [...new Set(pendingRows.filter((row) => row.type !== "CASHBACK").map((row) => assetIdByKey.get(`${InvestmentAssetType.MUTUAL_FUND}:${normalizeFundName(row.name)}`)!).filter(Boolean))];
+  const fundAssetIds = [...new Set(pendingRows.filter((row) => row.type !== "CASHBACK" || row.quantity.gt(0)).map((row) => assetIdByKey.get(`${InvestmentAssetType.MUTUAL_FUND}:${normalizeFundName(row.name)}`)!).filter(Boolean))];
   let imported = 0;
   const transactionData: Prisma.InvestmentTransactionCreateManyInput[] = [];
   await prisma.$transaction(async (tx) => {
@@ -557,9 +610,22 @@ export async function importBibitTransactionPdf(input: { accountId: string; buff
     };
     for (const row of pendingRows) {
       if (row.type === "CASHBACK") {
-        const assetId = assetIdByKey.get(`${InvestmentAssetType.OTHER}:${normalizeFundName("Cashback")}`)!;
+        const incomeAssetId = assetIdByKey.get(`${InvestmentAssetType.OTHER}:${normalizeFundName("Cashback")}`)!;
         const amount = money(row.value);
-        transactionData.push({ accountId: input.accountId, assetId, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: new D(0), grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" });
+        if (!cashbackIncomeAlreadyImportedKeys.has(row.sourceKey)) {
+          transactionData.push({ accountId: input.accountId, assetId: incomeAssetId, transactionType: InvestmentTransactionType.DIVIDEND, transactionDate: row.date, quantity: new D(0), unitPrice: new D(0), grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount, costBasisAmount: new D(0), currencyId: account.currencyId, note: meta(BIBIT_PDF, { source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" });
+        }
+        if (row.quantity.gt(0) && row.nav.gt(0) && row.name !== "Cashback") {
+          const assetEntry = assetsByName.get(normalizeFundName(row.name))!;
+          const holding = holdingFor(assetEntry.id);
+          const cost = amount;
+          holding.quantity = holding.quantity.plus(row.quantity);
+          holding.costBasis = money(holding.costBasis.plus(cost));
+          holding.touched = true;
+          const lotId = crypto.randomUUID();
+          transactionData.push({ accountId: input.accountId, assetId: assetEntry.id, holdingId: holding.id, transactionType: InvestmentTransactionType.BUY, transactionDate: row.date, quantity: row.quantity, unitPrice: row.nav, grossAmount: amount, feeAmount: new D(0), taxAmount: new D(0), otherCharges: new D(0), totalCashAmount: amount, netCashAmount: amount.neg(), costBasisAmount: cost, currencyId: account.currencyId, note: meta(LOT, { lotId, source: "BIBIT_PDF", sourceKey: row.sourceKey, sourceFile: input.fileName, kind: "CASHBACK" }), status: "IMPORTED" });
+          assetEntry.lots.push({ lotId, date: row.date, remaining: row.quantity, costPerUnit: cost.div(row.quantity) });
+        }
         imported += 1;
         continue;
       }
